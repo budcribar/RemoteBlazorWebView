@@ -93,8 +93,9 @@ export function visibleParts(control: ControlState, voice: VoiceState | null, op
     if (!options.switching) {
         // Give: only the current controller, and only when there is another party to hand off to.
         if (control.iHaveControl && otherParty(control)) parts.push('give');
-        // Take: only the owner may reclaim, and only when they do not already hold control.
-        if (control.isOwner && !control.iHaveControl) parts.push('take');
+        // Take: the owner may reclaim, and so may a remote user who handed control to the owner (lender), when they do not hold it.
+        const lender = control.participants.some(p => p.id === control.myClientId && p.lender);
+        if ((control.isOwner || lender) && !control.iHaveControl) parts.push('take');
     }
 
     if (options.shareLink && control.isOwner && control.shareUrl) parts.push('copy-link');

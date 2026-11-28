@@ -385,6 +385,48 @@ public class ControlTransferTests
     }
 
     [Fact]
+    public async Task A_remote_user_who_handed_control_to_the_owner_can_take_it_back()
+    {
+        await using var s = new Session();
+        var owner = s.Join("owner", owner: true);
+        s.Join("remote");
+        s.Join("viewer");
+        await WaitFor(() => s.State.PrimaryClientId == "owner");
+        await s.SetPrimary("owner", "remote");
+
+        await s.SetPrimary(requester: "remote", target: "owner"); // lends it to the person at the PC
+        Assert.Equal("owner", s.State.PrimaryClientId);
+        await WaitFor(() => owner.LastRoster()?.SingleOrDefault(p => p.Lender)?.Id == "remote");
+
+        await s.SetPrimary(requester: "viewer", target: "viewer"); // nobody else can
+        Assert.Equal("owner", s.State.PrimaryClientId);
+        await s.SetPrimary(requester: "remote", target: "viewer"); // and the lender only for itself
+        Assert.Equal("owner", s.State.PrimaryClientId);
+
+        await s.SetPrimary(requester: "remote", target: "remote"); // nobody at the PC: takes it back
+        Assert.Equal("remote", s.State.PrimaryClientId);
+        await WaitFor(() => owner.LastRoster() is { } r && r.Single(p => p.Primary).Id == "remote" && !r.Any(p => p.Lender));
+    }
+
+    [Fact]
+    public async Task The_loan_ends_when_the_owner_moves_control_on()
+    {
+        await using var s = new Session();
+        s.Join("owner", owner: true);
+        s.Join("remote");
+        s.Join("viewer");
+        await WaitFor(() => s.State.PrimaryClientId == "owner");
+        await s.SetPrimary("owner", "remote");
+        await s.SetPrimary("remote", "owner");
+
+        await s.SetPrimary("owner", "viewer"); // the owner hands it to someone else
+        await s.SetPrimary("viewer", "owner"); // who gives it back
+
+        await s.SetPrimary(requester: "remote", target: "remote"); // the old loan is over
+        Assert.Equal("owner", s.State.PrimaryClientId);
+    }
+
+    [Fact]
     public async Task Control_is_not_given_to_a_connection_that_is_not_attached()
     {
         await using var s = new Session();
@@ -656,7 +698,7 @@ public class ControlTransferTests
         }
     }
 
-    private sealed record Participant(string Id, bool Owner, bool Primary);
+    private sealed record Participant(string Id, bool Owner, bool Primary, bool Lender = false);
 
     private sealed class Connection(Task stream, CancellationTokenSource cancel, Writer writer) : IDisposable
     {
@@ -675,7 +717,8 @@ public class ControlTransferTests
             if (last is null) return null;
             using var doc = JsonDocument.Parse(last["participants:".Length..]);
             return [.. doc.RootElement.EnumerateArray().Select(e =>
-                new Participant(e.GetProperty("id").GetString()!, e.GetProperty("owner").GetBoolean(), e.GetProperty("primary").GetBoolean()))];
+                new Participant(e.GetProperty("id").GetString()!, e.GetProperty("owner").GetBoolean(), e.GetProperty("primary").GetBoolean(),
+                    e.TryGetProperty("lender", out var lender) && lender.GetBoolean()))];
         }
     }
 

@@ -34,6 +34,12 @@ namespace PeakSWC.RemoteWebView
         /// <summary>Who may be given control (the session's own list). Null in tests that build an IPC on its own.</summary>
         public SessionControllers? Controllers { get; init; }
 
+        /// <summary>
+        /// The remote user who passed control to the owner (the PC's own window): they may take it back, so a technician who lets the
+        /// person at the PC do something hands-on is not stuck if nobody is there. Empty once control moves any other way.
+        /// </summary>
+        public string LentBy { get; set; } = string.Empty;
+
         /// <summary>The signed-in user id of an attached connection, or null when it is not attached.</summary>
         public string? ConnectionUserId(string clientId)
         {
@@ -160,8 +166,10 @@ namespace PeakSWC.RemoteWebView
                     sb.Append("{\"id\":\"").Append(JsonEncodedText.Encode(brn.ClientId).ToString()).Append('"') // AOT-safe (no reflection serializer)
                       .Append(",\"owner\":").Append(brn.ClientId == ownerClientId ? "true" : "false")
                       .Append(",\"primary\":").Append(brn.ClientId == primaryClientId ? "true" : "false")
-                      .Append(",\"name\":\"").Append(JsonEncodedText.Encode(brn.UserName).ToString()).Append('"')
-                      .Append('}');
+                      .Append(",\"name\":\"").Append(JsonEncodedText.Encode(brn.UserName).ToString()).Append('"');
+                    if (brn.ClientId == LentBy && LentBy.Length > 0 && primaryClientId == ownerClientId)
+                        sb.Append(",\"lender\":true"); // may take control back (SetPrimary)
+                    sb.Append('}');
                 }
                 sb.Append(']');
                 var notice = new StringRequest { Request = sb.ToString() };
