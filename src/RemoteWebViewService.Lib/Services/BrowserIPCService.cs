@@ -437,24 +437,25 @@ namespace PeakSWC.RemoteWebView
             }
         }
 
+        /// <summary>
+        /// The requester must be who it says: every browser knows the controller's and the owner's clientId (the roster),
+        /// only the connection itself knows its key. And it must be someone: before anyone has claimed control, the
+        /// controller's clientId is empty, which a request with no clientId would otherwise equal.
+        /// </summary>
+        private static bool MaySetPrimary(ServiceState serviceState, string requester, string target, string current, string owner, string lentBy, string clientKey) =>
+            !string.IsNullOrEmpty(requester) && serviceState.ClientKeys.Matches(requester, clientKey) &&
+            (requester == current ||                                                  // current controller passes control
+             (requester == owner && target == owner && !string.IsNullOrEmpty(owner)) || // owner reclaims to itself
+             (requester == lentBy && target == lentBy && current == owner && !string.IsNullOrEmpty(owner))); // lent to the owner: take it back
+
         private async Task<Empty> SetPrimaryCore(ServiceState serviceState, SetPrimaryRequest request)
         {
             string requester = request.ClientId;
             string target = request.Target;
             string current = serviceState.PrimaryClientId;
             string owner = serviceState.OwnerClientId;
-
-            // The requester must be who it says: every browser knows the controller's and the owner's clientId (the
-            // roster), only the connection itself knows its key. And it must be someone: before anyone has claimed
-            // control, the controller's clientId is empty, which a request with no clientId would otherwise equal.
             string lentBy = serviceState.IPC.LentBy;
-            bool allowed =
-                !string.IsNullOrEmpty(requester) && serviceState.ClientKeys.Matches(requester, request.ClientKey) &&
-                (requester == current ||                                                  // current controller passes control
-                 (requester == owner && target == owner && !string.IsNullOrEmpty(owner)) || // owner reclaims to itself
-                 (requester == lentBy && target == lentBy && current == owner && !string.IsNullOrEmpty(owner))); // lent to the owner: take it back
-
-            if (!allowed)
+            if (!MaySetPrimary(serviceState, requester, target, current, owner, lentBy, request.ClientKey))
             {
                 logger.LogInformation("SetPrimary denied. Id: {Id}, requester: {Requester}, target: {Target}, current: {Current}, owner: {Owner}", request.Id, requester, target, current, owner);
                 return new Empty();
