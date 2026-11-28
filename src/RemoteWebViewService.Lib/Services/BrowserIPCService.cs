@@ -98,7 +98,10 @@ namespace PeakSWC.RemoteWebView
                 // The signed-in name, for the roster and the app's audit (ParticipantsChanged). The page's sign-in cookie comes
                 // with its gRPC-Web call when the relay serves both; otherwise (and without authorization) it is empty.
                 var userName = SignedInName(context);
-                serviceState.IPC.BrowserResponseStream(new BrowserResponseNode(responseStream, request.ClientId, request.IsPrimary) { UserName = userName, UserId = SignedInId(context) }, linkedToken);
+                serviceState.IPC.BrowserResponseStream(new BrowserResponseNode(responseStream, request.ClientId, IsControllerConnection(serviceState, request.ClientId)) { UserName = userName, UserId = SignedInId(context) }, linkedToken);
+                // A first claim of control can land between the check above and the stream joining the session.
+                if (IsControllerConnection(serviceState, request.ClientId))
+                    serviceState.IPC.MarkPrimary(request.ClientId);
 
                 // The machine owner holds control from the start. The owner's surface may connect after the remote user
                 // (in mirror mode it connects only once the remote user is present), so promote it on its first
@@ -239,6 +242,13 @@ namespace PeakSWC.RemoteWebView
         /// SendMessage gate; the sequence counter is then reset so the new controller (which resets its own outgoing
         /// sequence on the primaryChanged notice) lines up at 1; finally browsers are told who now has control.
         /// </summary>
+        /// <summary>
+        /// Whether a connection opening its stream is the controller. Taken from the session's live state, never from the
+        /// browser's own isPrimary flag: a first claim that arrives after the stream opens flips it (MarkPrimary).
+        /// </summary>
+        private static bool IsControllerConnection(ServiceState serviceState, string clientId) =>
+            !string.IsNullOrEmpty(clientId) && clientId == serviceState.PrimaryClientId;
+
         private static async Task PromoteAsync(ServiceState serviceState, string targetClientId, string? excludeClientId = null)
         {
             serviceState.PrimaryClientId = targetClientId;
@@ -314,6 +324,7 @@ namespace PeakSWC.RemoteWebView
                         return new SendMessageResponse { Id = request.Id, Success = false };
                     }
                     serviceState.PrimaryClientId = request.ClientId;
+                    serviceState.IPC.MarkPrimary(request.ClientId);
                     serviceState.IPC.BroadcastParticipants(serviceState.OwnerClientId, serviceState.PrimaryClientId);
                 }
 
@@ -516,6 +527,8 @@ namespace PeakSWC.RemoteWebView
                 return new Empty(); // already restarting
 
             logger.LogInformation("Restart requested. Id: {Id}, requester: {Requester}", request.Id, requester);
+            // While the controller is still attached: the new copy gives control back only to this user.
+            shutdownService.RememberController(serviceState);
             serviceState.IPC.BroadcastRestarting();
             await serviceState.IPC.ReceiveMessage(new WebMessageResponse { Response = "refreshed:" }).ConfigureAwait(false);
 

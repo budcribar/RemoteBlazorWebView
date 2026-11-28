@@ -127,6 +127,19 @@ namespace PeakSWC.RemoteWebView
         }
 
         /// <summary>
+        /// Marks <paramref name="primaryClientId"/> as the controlling connection without telling the browsers, for the first
+        /// claim of control, which broadcasts the roster itself. The flag decides who receives controller-only responses.
+        /// </summary>
+        public void MarkPrimary(string primaryClientId)
+        {
+            lock (browserStateLock)
+            {
+                foreach (var brn in observers.Keys)
+                    brn.IsPrimary = brn.ClientId == primaryClientId;
+            }
+        }
+
+        /// <summary>
         /// Tells every attached browser that the app is about to restart ("restarting:"), so each page waits for the new
         /// copy and comes back by itself. Sent straight to each browser, not through message history.
         /// </summary>
@@ -222,9 +235,12 @@ namespace PeakSWC.RemoteWebView
                             }
                             else if (!m.Request.Contains("EndInvokeDotNet") && enableMirrors)
                                 messageHistory.Enqueue(m);
-                            foreach (var observer in observers.Values)
+                            // With mirroring off only the controlling connection sees the UI. Others still get the
+                            // direct notices (roster, control changes, restart), which do not come through here.
+                            foreach (var (node, observer) in observers)
                             {
-                                observer.Writer.TryWrite(m);
+                                if (enableMirrors || node.IsPrimary)
+                                    observer.Writer.TryWrite(m);
                             }
                         }
                     }

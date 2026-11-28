@@ -209,6 +209,34 @@ public class BugBountyTests
     }
 
     [Fact]
+    public async Task With_mirroring_off_only_the_controlling_connection_receives_ui_frames()
+    {
+        using var serviceCts = new CancellationTokenSource();
+        var ipc = new IPC(serviceCts.Token, NullLogger<RemoteWebViewService>.Instance, enableMirrors: false);
+        var controller = Channel.CreateUnbounded<string>();
+        var viewer = Channel.CreateUnbounded<string>();
+        using var controllerCts = new CancellationTokenSource();
+        using var viewerCts = new CancellationTokenSource();
+        ipc.BrowserResponseStream(new BrowserResponseNode(new CallbackStreamWriter<StringRequest>(m => controller.Writer.TryWrite(m.Request)), "controller", isPrimary: true), controllerCts);
+        ipc.BrowserResponseStream(new BrowserResponseNode(new CallbackStreamWriter<StringRequest>(m => viewer.Writer.TryWrite(m.Request)), "viewer", isPrimary: false), viewerCts);
+
+        await ipc.SendMessage("frame-1");
+        Assert.Equal("frame-1", await controller.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)));
+        await Task.Delay(200);
+        Assert.False(viewer.Reader.TryRead(out _));
+
+        // Control moves: from then on the new controller sees the UI and the old one does not.
+        ipc.MarkPrimary("viewer");
+        await ipc.SendMessage("frame-2");
+        Assert.Equal("frame-2", await viewer.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)));
+        await Task.Delay(200);
+        Assert.False(controller.Reader.TryRead(out _));
+
+        serviceCts.Cancel();
+        ipc.Shutdown();
+    }
+
+    [Fact]
     public async Task Bug05_ServerFileSyncManager_faults_pending_metadata_and_data_requests_when_stream_write_throws()
     {
         using var manager = new ServerFileSyncManager(NullLogger<ServerFileSyncManager>.Instance);
