@@ -7,6 +7,8 @@ export interface Participant {
     id: string;
     owner: boolean;
     primary: boolean;
+    /** Handed control to the owner and may take it back (the relay allows it). */
+    lender?: boolean;
 }
 
 /**

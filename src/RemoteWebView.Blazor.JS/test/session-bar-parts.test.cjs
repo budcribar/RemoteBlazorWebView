@@ -42,6 +42,14 @@ test('the remote user can only give control back, and a viewer has no buttons', 
     assert.equal(bar.isViewer(state(REMOTE, OWNER, REMOTE, VIEWER)), false);
 });
 
+test('a remote user who lent control to the owner can take it back', () => {
+    const lent = state(REMOTE, OWNER, REMOTE, VIEWER);
+    lent.participants = lent.participants.map(p => p.id === REMOTE ? { ...p, lender: true } : p);
+    assert.deepEqual(parts(lent), ['dot', 'status', 'take']);
+    const viewer = { ...lent, myClientId: VIEWER };
+    assert.deepEqual(parts(viewer), ['dot', 'status']);
+});
+
 test('copy link and restart are shown only when the app asks, and only to those allowed', () => {
     const asked = options({ shareLink: true, restart: true });
     assert.deepEqual(parts(state(OWNER, REMOTE, REMOTE), asked), ['dot', 'status', 'take', 'copy-link', 'restart']); // the owner, without control

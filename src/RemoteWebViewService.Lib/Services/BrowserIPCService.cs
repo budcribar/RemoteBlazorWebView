@@ -436,10 +436,12 @@ namespace PeakSWC.RemoteWebView
             // The requester must be who it says: every browser knows the controller's and the owner's clientId (the
             // roster), only the connection itself knows its key. And it must be someone: before anyone has claimed
             // control, the controller's clientId is empty, which a request with no clientId would otherwise equal.
+            string lentBy = serviceState.IPC.LentBy;
             bool allowed =
                 !string.IsNullOrEmpty(requester) && serviceState.ClientKeys.Matches(requester, request.ClientKey) &&
                 (requester == current ||                                                  // current controller passes control
-                 (requester == owner && target == owner && !string.IsNullOrEmpty(owner))); // owner reclaims to itself
+                 (requester == owner && target == owner && !string.IsNullOrEmpty(owner)) || // owner reclaims to itself
+                 (requester == lentBy && target == lentBy && current == owner && !string.IsNullOrEmpty(owner))); // lent to the owner: take it back
 
             if (!allowed)
             {
@@ -472,6 +474,8 @@ namespace PeakSWC.RemoteWebView
                 controllers.Add(targetUser);
             }
 
+            // A remote user in control who hands it to the owner lends it: they may take it back. Any other move ends the loan.
+            serviceState.IPC.LentBy = requester == current && requester != owner && target == owner ? requester : string.Empty;
             await PromoteAsync(serviceState, target).ConfigureAwait(false);
             logger.LogInformation("Control transferred. Id: {Id}, from: {From}, to: {To}", request.Id, current, target);
             return new Empty();
