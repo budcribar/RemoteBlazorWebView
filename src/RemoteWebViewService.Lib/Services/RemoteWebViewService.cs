@@ -89,6 +89,8 @@ namespace PeakSWC.RemoteWebView
             state.IPC.ParticipantEvents = request.ParticipantEvents;
             // A session an agent started for a signed-in user: only that user is given control (others may watch).
             state.Controllers.Add(agents?.StartedBy(request.Id));
+            // A copy restarted while a signed-in remote user had control: control goes back to that user, not to whoever joins first.
+            state.Controllers.Add(shutdownService.TakeHandoff(request.Id));
 
             using CancellationTokenSource linkedToken = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, state.Token);
             try
@@ -268,12 +270,11 @@ namespace PeakSWC.RemoteWebView
             // One source for the read loop and the writer, created once the client registration exists.
             CancellationTokenSource? linkedToken = null;
             CancellationTokenSource activeToken;
+            ServiceState? serviceState = null;
             try
             {
                 DateTime responseReceived = DateTime.UtcNow;
                 DateTime responseSent = DateTime.UtcNow;
-
-                ServiceState? serviceState = null;
 
                 if (!await requestStream.MoveNext(context.CancellationToken).ConfigureAwait(false))
                     return;
@@ -284,9 +285,16 @@ namespace PeakSWC.RemoteWebView
                     if (message == null || string.IsNullOrWhiteSpace(message.Id))
                         return;
 
-                    id = message.Id;
+                    if (serviceState != null && !string.Equals(message.Id, id, StringComparison.Ordinal))
+                    {
+                        // The stream was authorized for one session; it may not speak for another.
+                        logger.LogWarning("Ping for session {Id} ignored: the stream belongs to session {Bound}.", message.Id, id);
+                        activeToken = linkedToken ?? throw new InvalidOperationException("Ping registration was not created.");
+                        continue;
+                    }
                     if (serviceState == null)
                     {
+                        id = message.Id;
                         using (var pending = PendingSessions.Join(serviceDictionary, id.ToString()))
                             serviceState = await pending.Source.Task.WaitAsync(TimeSpan.FromSeconds(60), CancellationToken.None).ConfigureAwait(false);
                         if (!AppAccess.Allows(serviceState, context))
@@ -316,7 +324,7 @@ namespace PeakSWC.RemoteWebView
                                     {
                                         await responseStream.WriteAsync(new PingMessageResponse { Id = id, Cancelled = true }, writerToken.Token).ConfigureAwait(false);
                                         logger.LogWarning("Ping timeout for Id: {Id}", id);
-                                        await shutdownService.Shutdown(id, SessionEndReason.PingTimeout, detail: $"no reply within {(message.PingIntervalSeconds > 0 ? message.PingIntervalSeconds : 30)} s").ConfigureAwait(false);
+                                        await shutdownService.Shutdown(id, serviceState, SessionEndReason.PingTimeout, detail: $"no reply within {(message.PingIntervalSeconds > 0 ? message.PingIntervalSeconds : 30)} s").ConfigureAwait(false);
                                         break;
                                     }
                                 }
@@ -350,7 +358,7 @@ namespace PeakSWC.RemoteWebView
                     logger.LogDebug(ex, "Ping stream for session {Id} stopped: the session is already ending ({Reason}).", id, ended);
                 else if (!string.IsNullOrWhiteSpace(id))
                     // The session was still running, so the app's own ping stream went away: its connection closed or dropped.
-                    await shutdownService.Shutdown(id, SessionEndReason.PingStreamClosed).ConfigureAwait(false);
+                    await shutdownService.Shutdown(id, serviceState, SessionEndReason.PingStreamClosed).ConfigureAwait(false);
             }
             catch (Exception ex) when (shutdownService.HasEnded(id, out var ended))
             {
@@ -360,7 +368,7 @@ namespace PeakSWC.RemoteWebView
             {
                 logger.LogError(ex, "Exception in Ping for Id: {Id}", id);
                 if (!string.IsNullOrWhiteSpace(id))
-                    await shutdownService.Shutdown(id, SessionEndReason.PingStreamFailed, ex).ConfigureAwait(false);
+                    await shutdownService.Shutdown(id, serviceState, SessionEndReason.PingStreamFailed, ex).ConfigureAwait(false);
             }
             finally
             {

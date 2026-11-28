@@ -52,6 +52,128 @@ public class PingShutdownTests
         }
     }
 
+    [Fact]
+    public async Task A_ping_stream_that_names_another_session_and_fails_leaves_that_session_running()
+    {
+        var services = new ConcurrentDictionary<string, TaskCompletionSource<ServiceState>>();
+        var a = Guid.NewGuid().ToString();
+        var b = Guid.NewGuid().ToString();
+        await using var stateA = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = a };
+        await using var stateB = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = b };
+        services[a] = Ready(stateA);
+        services[b] = Ready(stateB);
+
+        var channels = new ConcurrentDictionary<string, Channel<string>>();
+        using var files = new ServerFileSyncManager(NullLogger<ServerFileSyncManager>.Instance);
+        var service = new RemoteWebViewService(
+            NullLogger<RemoteWebViewService>.Instance,
+            services,
+            channels,
+            new ShutdownService(NullLogger<RemoteWebViewService>.Instance, channels, services),
+            files);
+
+        var reader = new ScriptedPingReader(
+            new PingMessageRequest { Id = a, Initialize = true, PingIntervalSeconds = 30 },
+            new PingMessageRequest { Id = b });
+        using var call = new CancellationTokenSource();
+        try
+        {
+            await service.Ping(reader, new QuietPingWriter(), new CallContext(call.Token)).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            stateA.Cancel();
+        }
+
+        Assert.False(services.ContainsKey(a));
+        Assert.True(services.ContainsKey(b));
+    }
+
+    [Fact]
+    public async Task Shutdown_bound_to_an_old_registration_does_not_end_a_newer_one_with_the_same_id()
+    {
+        var services = new ConcurrentDictionary<string, TaskCompletionSource<ServiceState>>();
+        var id = Guid.NewGuid().ToString();
+        await using var old = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = id };
+        await using var current = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = id };
+        services[id] = Ready(current);
+        var channels = new ConcurrentDictionary<string, Channel<string>>();
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, channels, services);
+
+        await shutdown.Shutdown(id, old, SessionEndReason.PingStreamClosed);
+        Assert.True(services.ContainsKey(id));
+
+        await shutdown.Shutdown(id, current, SessionEndReason.PingStreamClosed);
+        Assert.False(services.ContainsKey(id));
+    }
+
+    [Fact]
+    public async Task A_session_that_ends_while_a_signed_in_remote_user_has_control_hands_control_to_that_user_only()
+    {
+        var services = new ConcurrentDictionary<string, TaskCompletionSource<ServiceState>>();
+        var id = Guid.NewGuid().ToString();
+        await using var state = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = id };
+        using var stream = CancellationTokenSource.CreateLinkedTokenSource(state.Token);
+        state.IPC.BrowserResponseStream(new BrowserResponseNode(new NullStringWriter(), "tech", true) { UserId = "oid-tech" }, stream);
+        state.IPC.BrowserResponseStream(new BrowserResponseNode(new NullStringWriter(), "other", false) { UserId = "oid-other" }, stream);
+        state.PrimaryClientId = "tech";
+        services[id] = Ready(state);
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, new ConcurrentDictionary<string, Channel<string>>(), services);
+
+        await shutdown.Shutdown(id, SessionEndReason.RequestedByApp);
+
+        Assert.Equal("oid-tech", shutdown.TakeHandoff(id));
+        Assert.Null(shutdown.TakeHandoff(id)); // once
+    }
+
+    [Fact]
+    public async Task No_handoff_is_kept_when_the_owner_or_nobody_had_control()
+    {
+        var services = new ConcurrentDictionary<string, TaskCompletionSource<ServiceState>>();
+        var id = Guid.NewGuid().ToString();
+        await using var state = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = id };
+        using var stream = CancellationTokenSource.CreateLinkedTokenSource(state.Token);
+        state.IPC.BrowserResponseStream(new BrowserResponseNode(new NullStringWriter(), "owner", true) { UserId = "oid-owner" }, stream);
+        state.OwnerClientId = "owner";
+        state.PrimaryClientId = "owner";
+        services[id] = Ready(state);
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, new ConcurrentDictionary<string, Channel<string>>(), services);
+
+        await shutdown.Shutdown(id, SessionEndReason.RequestedByApp);
+
+        Assert.Null(shutdown.TakeHandoff(id));
+    }
+
+    private sealed class NullStringWriter : IServerStreamWriter<StringRequest>
+    {
+        public WriteOptions? WriteOptions { get; set; }
+        public Task WriteAsync(StringRequest message) => Task.CompletedTask;
+    }
+
+    private static TaskCompletionSource<ServiceState> Ready(ServiceState state)
+    {
+        var ready = new TaskCompletionSource<ServiceState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ready.SetResult(state);
+        return ready;
+    }
+
+    /// <summary>Hands out the messages in order, then fails the stream as a dropped connection does.</summary>
+    private sealed class ScriptedPingReader(params PingMessageRequest[] messages) : IAsyncStreamReader<PingMessageRequest>
+    {
+        private int _next;
+        public PingMessageRequest Current { get; private set; } = new();
+
+        public Task<bool> MoveNext(CancellationToken cancellationToken)
+        {
+            if (_next < messages.Length)
+            {
+                Current = messages[_next++];
+                return Task.FromResult(true);
+            }
+            throw new IOException("The connection dropped.");
+        }
+    }
+
     private sealed class ShutdownPingReader : IAsyncStreamReader<PingMessageRequest>
     {
         private readonly string _id;

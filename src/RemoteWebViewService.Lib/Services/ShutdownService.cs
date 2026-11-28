@@ -15,6 +15,35 @@ namespace PeakSWC.RemoteWebView.Services
 
         private readonly ConcurrentDictionary<string, (SessionEndReason Reason, DateTime EndedUtc)> _ended = new(StringComparer.Ordinal);
 
+        /// <summary>How long a restarted session's new copy may take to register and still inherit its controller.</summary>
+        public static readonly TimeSpan HandoffLifetime = TimeSpan.FromMinutes(10);
+
+        private readonly ConcurrentDictionary<string, (string UserId, DateTime ExpiresUtc)> _handoffs = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Remembers who had control of <paramref name="state"/> when that was a signed-in remote user (not the owner's page),
+        /// so the copy that registers next under the same id gives control only to that user (<see cref="TakeHandoff"/>).
+        /// Without this a restarted app hands control to whichever remote viewer joins first.
+        /// </summary>
+        public void RememberController(ServiceState state)
+        {
+            var primary = state.PrimaryClientId;
+            if (string.IsNullOrEmpty(state.Id) || string.IsNullOrEmpty(primary) || primary == state.OwnerClientId)
+                return;
+            var userId = state.IPC?.ConnectionUserId(primary);
+            if (string.IsNullOrEmpty(userId))
+                return;
+            _handoffs[state.Id] = (userId, DateTime.UtcNow + HandoffLifetime);
+        }
+
+        /// <summary>The user who had control of the previous copy of session <paramref name="id"/>, once, or null.</summary>
+        public string? TakeHandoff(string id)
+        {
+            if (string.IsNullOrEmpty(id) || !_handoffs.TryRemove(id, out var handoff))
+                return null;
+            return DateTime.UtcNow <= handoff.ExpiresUtc ? handoff.UserId : null;
+        }
+
         /// <summary>True when the session ended within <see cref="RememberEnded"/>, with why. Used only to choose a log level.</summary>
         public bool HasEnded(string id, out SessionEndReason reason)
         {
@@ -71,12 +100,26 @@ namespace PeakSWC.RemoteWebView.Services
         /// <param name="reason">Why the session ends.</param>
         /// <param name="exception">The error behind it, when there is one.</param>
         /// <param name="detail">Extra context for the log line, e.g. which browser connection left.</param>
-        public async Task Shutdown(string id, SessionEndReason reason, Exception? exception = null, string? detail = null)
+        public Task Shutdown(string id, SessionEndReason reason, Exception? exception = null, string? detail = null) =>
+            Shutdown(id, null, reason, exception, detail);
+
+        /// <summary>
+        /// Ends session <paramref name="id"/> only while it is still the registration <paramref name="only"/>, so a stream bound
+        /// to one registration never ends a newer one under the same id (or any other session).
+        /// </summary>
+        public async Task Shutdown(string id, ServiceState? only, SessionEndReason reason, Exception? exception = null, string? detail = null)
         {
             if (string.IsNullOrWhiteSpace(id))
                 return;
 
-            if (serviceDictionary.TryRemove(id, out var client))
+            TaskCompletionSource<ServiceState>? client;
+            bool removed = only is null
+                ? serviceDictionary.TryRemove(id, out client)
+                : serviceDictionary.TryGetValue(id, out client)
+                    && client.Task.IsCompletedSuccessfully
+                    && ReferenceEquals(client.Task.Result, only)
+                    && serviceDictionary.TryRemove(KeyValuePair.Create(id, client));
+            if (removed && client is not null)
             {
                 try
                 {
@@ -85,6 +128,7 @@ namespace PeakSWC.RemoteWebView.Services
                     LogShutdown(id, reason, exception, detail, known);
 
                     var serviceState = known ?? await client.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                    RememberController(serviceState);
                     try
                     {
                         await (serviceState.IPC?.WriteToClientAsync(new WebMessageResponse { Response = "shutdown:" }) ?? Task.CompletedTask).ConfigureAwait(false);

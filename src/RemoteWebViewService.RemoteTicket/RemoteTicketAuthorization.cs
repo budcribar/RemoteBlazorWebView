@@ -35,6 +35,7 @@ namespace PeakSWC.RemoteWebView
                 throw new InvalidOperationException($"RelayTicket:SigningKey (or RELAY_TICKET_SECRET) must be at least {RemoteTicketSettings.MinimumSigningKeyBytes} bytes for the RemoteTicket provider.");
             if (string.IsNullOrEmpty(settings.AuthorityUrl))
                 throw new InvalidOperationException("RelayTicket:AuthorityUrl is required for the RemoteTicket provider.");
+            var authority = RemoteTicketSettings.ValidateAuthorityUrl(settings.AuthorityUrl);
 
             services.AddSingleton(settings);
             services.AddSingleton<RemoteTicketUsers>();
@@ -44,9 +45,9 @@ namespace PeakSWC.RemoteWebView
 
             services.AddHttpClient(HttpClientName, client =>
             {
-                client.BaseAddress = new Uri(settings.AuthorityUrl.TrimEnd('/') + "/");
+                client.BaseAddress = authority;
                 client.Timeout = TimeSpan.FromSeconds(15);
-            }).ConfigurePrimaryHttpMessageHandler(sp => (HttpMessageHandler?)sp.GetService<RemoteTicketAuthorityHandler>() ?? new SocketsHttpHandler());
+            }).ConfigurePrimaryHttpMessageHandler(sp => (HttpMessageHandler?)sp.GetService<RemoteTicketAuthorityHandler>() ?? new SocketsHttpHandler { AllowAutoRedirect = false });
 
             services.AddSingleton<IShopSessionPolicy>(sp => new RemoteTicketSessionPolicy(
                 sp.GetRequiredService<IHttpClientFactory>().CreateClient(HttpClientName),
@@ -77,6 +78,34 @@ namespace PeakSWC.RemoteWebView
         public string AuthorityUrl { get; init; } = "";
         public string LoginUrl { get; init; } = "";
         public bool AllowUnregisteredGroups { get; init; }
+
+        /// <summary>
+        /// The authority base address. Requests to it carry the signing key and agent credentials, so it must be https.
+        /// Plain http is accepted only for a loopback host or a private-network name (a single label or a name under
+        /// <c>.internal</c>, such as a Railway private service), which public DNS never resolves.
+        /// </summary>
+        public static Uri ValidateAuthorityUrl(string authorityUrl)
+        {
+            if (!Uri.TryCreate(authorityUrl.TrimEnd('/') + "/", UriKind.Absolute, out var uri))
+                throw new InvalidOperationException("RelayTicket:AuthorityUrl must be an absolute URL.");
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+                throw new InvalidOperationException("RelayTicket:AuthorityUrl must not contain user information.");
+            if (uri.Scheme == Uri.UriSchemeHttps)
+                return uri;
+            if (uri.Scheme == Uri.UriSchemeHttp && IsPrivateHost(uri))
+                return uri;
+            throw new InvalidOperationException("RelayTicket:AuthorityUrl must use https.");
+        }
+
+        private static bool IsPrivateHost(Uri uri)
+        {
+            if (uri.IsLoopback)
+                return true;
+            if (uri.HostNameType != UriHostNameType.Dns)
+                return false;
+            var host = uri.IdnHost.TrimEnd('.');
+            return !host.Contains('.') || host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase);
+        }
 
         public static RemoteTicketSettings From(IConfiguration configuration)
         {

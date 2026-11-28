@@ -70,3 +70,8 @@ src/RemoteWebWindow.Blazor.JS/dist/remote.blazor.desktop.js
 /Report20241109-1437.diagsession
 /perf-results/
 /EditWebView.diff
+
+# Publish profiles downloaded from a host carry deployment passwords. Never commit them.
+*.PublishSettings
+*.publishsettings
+*.pubxml.user

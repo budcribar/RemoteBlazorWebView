@@ -196,6 +196,34 @@ public class RemoteTicketTests
         new RemoteTicketAuthorization().ConfigureServices(new ServiceCollection(), Config(Secret));
     }
 
+    [Theory]
+    [InlineData("https://authority.example", true)]
+    [InlineData("https://authority.example/base/", true)]
+    [InlineData("http://localhost:5000", true)]
+    [InlineData("http://127.0.0.1:5000", true)]
+    [InlineData("http://admin.railway.internal:8080", true)]
+    [InlineData("http://admin:8080", true)]
+    [InlineData("http://authority.example", false)]
+    [InlineData("http://203.0.113.5", false)]
+    [InlineData("ftp://authority.example", false)]
+    [InlineData("https://user:pass@authority.example", false)]
+    [InlineData("authority.example", false)]
+    public void The_authority_url_must_be_https_unless_it_is_a_private_host(string url, bool accepted)
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["RelayTicket:SigningKey"] = Secret,
+                ["RelayTicket:AuthorityUrl"] = url,
+            })
+            .Build();
+        void Configure() => new RemoteTicketAuthorization().ConfigureServices(new ServiceCollection(), config);
+        if (accepted)
+            Configure();
+        else
+            Assert.Throws<InvalidOperationException>(Configure);
+    }
+
     [Fact]
     public void CheckAdminAccess_respects_authority_unattended_flag_and_role()
     {
