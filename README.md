@@ -18,6 +18,8 @@ As a seamless replacement for the Microsoft.AspNetCore.Components.WebView.Window
 # Demo Video
 ![RemoteBlazorWebView](https://raw.githubusercontent.com/budcribar/RemoteBlazorWebView/net11/icons/RemoteBlazorWebView.gif)
 
+[Watch the narrated .NET 10 / .NET 11 overview video (MP4)](https://github.com/budcribar/RemoteBlazorWebViewTutorial/releases/latest/download/RemoteBlazorWebView_Demo.mp4)
+
 # Usage instructions
 
 Run RemoteWebViewService from this repo:
