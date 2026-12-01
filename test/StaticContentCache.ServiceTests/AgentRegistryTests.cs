@@ -451,6 +451,20 @@ public class AgentRegistryTests
         Assert.Equal(PowerSource.PowerBattery, info.PowerSource);
     }
 
+    [Theory]
+    [InlineData("arm64", "arm64")]
+    [InlineData(" X64 ", "x64")]
+    [InlineData("", "")]
+    [InlineData("riscv<script>", "")]
+    public void Hello_carries_the_windows_architecture(string sent, string stored)
+    {
+        var registry = new AgentRegistry(new ManualTime());
+        var hello = Hello("m-1");
+        hello.OsArchitecture = sent;
+        registry.Register(hello, "10.0.0.1", null);
+        Assert.Equal(stored, registry.GetAgent("m-1")!.OsArchitecture);
+    }
+
     [Fact]
     public void Conditions_not_met_ends_the_launch()
     {
