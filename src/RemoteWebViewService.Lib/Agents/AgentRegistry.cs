@@ -271,6 +271,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.AlertSettingsRevision = hello.AlertSettingsRevision;
                 info.UtcOffsetMinutes = hello.UtcOffsetMinutes;
                 info.PowerSource = hello.PowerSource;
+                info.OsArchitecture = NormalizeArchitecture(hello.OsArchitecture);
 
                 if (latestRelease != null)
                     entry.Commands.Writer.TryWrite(new HubCommand { ReleaseAvailable = latestRelease.Clone() });
@@ -289,6 +290,13 @@ namespace PeakSWC.RemoteWebView.Agents
             // Outside the lock: cancelling runs the old stream's registrations.
             previous?.Cancel();
             return connection;
+        }
+
+        /// <summary>Keeps only the architecture names an agent sends ("x64", "arm64", "x86"); anything else is stored as unknown (empty).</summary>
+        internal static string NormalizeArchitecture(string? value)
+        {
+            var text = (value ?? "").Trim().ToLowerInvariant();
+            return text is "x64" or "arm64" or "x86" ? text : "";
         }
 
         private static byte[]? HashAgentToken(string? token) =>

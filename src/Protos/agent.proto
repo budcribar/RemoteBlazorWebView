@@ -55,6 +55,7 @@ message AgentHello {
   int64 alert_settings_revision = 13;        // revision of the alert setting the agent has saved (0 = none yet: its defaults)
   int32 utc_offset_minutes = 14;             // the PC's local time minus UTC, in minutes, now (with daylight saving)
   PowerSource power_source = 15;             // on AC or on battery now; POWER_UNKNOWN on older agents
+  string os_architecture = 16;               // Windows architecture: "x64" or "arm64" (not the agent process); empty on older agents
 }
 
 message Heartbeat {
@@ -446,6 +447,7 @@ message AgentInfo {
   int64 alert_settings_revision = 17;        // the alert-settings revision the agent last reported
   int32 utc_offset_minutes = 18;             // from the last hello or heartbeat
   PowerSource power_source = 19;             // from the last hello or heartbeat
+  string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
 }
 
 message AgentList {
