@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
@@ -127,11 +128,14 @@ namespace PeakSWC.RemoteWebView.Services
                     RememberEnd(id, reason);
                     LogShutdown(id, reason, exception, detail, known);
 
-                    var serviceState = known ?? await client.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                    // only is the registration this call may end. Its token cancels the wait and the shutdown write.
+                    // An unbound shutdown has no registration to follow, so it does not borrow some other token.
+                    var shutdownToken = only?.Token ?? CancellationToken.None;
+                    var serviceState = known ?? await client.Task.WaitAsync(TimeSpan.FromSeconds(5), shutdownToken).ConfigureAwait(false);
                     RememberController(serviceState);
                     try
                     {
-                        await (serviceState.IPC?.WriteToClientAsync(new WebMessageResponse { Response = "shutdown:" }) ?? Task.CompletedTask).ConfigureAwait(false);
+                        await (serviceState.IPC?.WriteToClientAsync(new WebMessageResponse { Response = "shutdown:" }, shutdownToken) ?? Task.CompletedTask).ConfigureAwait(false);
                     }
                     catch (Exception writeEx) when (writeEx is InvalidOperationException or System.IO.IOException or OperationCanceledException)
                     {

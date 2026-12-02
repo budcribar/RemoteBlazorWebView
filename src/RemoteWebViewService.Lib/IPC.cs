@@ -169,20 +169,14 @@ namespace PeakSWC.RemoteWebView
                 // their connections come first, so pages that hand control to "the remote user" pick one who may have it.
                 var controllers = Controllers;
                 bool limited = controllers?.IsLimited == true;
-                foreach (var brn in observers.Keys.OrderBy(k => limited && k.ClientId != ownerClientId && !controllers!.Lists(k.UserId) ? 1 : 0).ThenBy(k => k.JoinOrder))
+                foreach (var brn in observers.Keys.OrderBy(k => JoinRank(k, limited, ownerClientId, controllers)).ThenBy(k => k.JoinOrder))
                 {
                     if (brn.ClientId == excludeClientId)
                         continue;
                     if (!first)
                         sb.Append(',');
                     first = false;
-                    sb.Append("{\"id\":\"").Append(JsonEncodedText.Encode(brn.ClientId).ToString()).Append('"') // AOT-safe (no reflection serializer)
-                      .Append(",\"owner\":").Append(brn.ClientId == ownerClientId ? "true" : "false")
-                      .Append(",\"primary\":").Append(brn.ClientId == primaryClientId ? "true" : "false")
-                      .Append(",\"name\":\"").Append(JsonEncodedText.Encode(brn.UserName).ToString()).Append('"');
-                    if (brn.ClientId == LentBy && LentBy.Length > 0 && primaryClientId == ownerClientId)
-                        sb.Append(",\"lender\":true"); // may take control back (SetPrimary)
-                    sb.Append('}');
+                    AppendParticipant(sb, brn, ownerClientId, primaryClientId);
                 }
                 sb.Append(']');
                 var notice = new StringRequest { Request = sb.ToString() };
@@ -193,6 +187,20 @@ namespace PeakSWC.RemoteWebView
                 if (ParticipantEvents)
                     responseChannel.Writer.TryWrite(new WebMessageResponse { Response = notice.Request });
             }
+        }
+
+        private static int JoinRank(BrowserResponseNode node, bool limited, string ownerClientId, SessionControllers? controllers) =>
+            limited && node.ClientId != ownerClientId && !controllers!.Lists(node.UserId) ? 1 : 0;
+
+        private void AppendParticipant(StringBuilder sb, BrowserResponseNode brn, string ownerClientId, string primaryClientId)
+        {
+            sb.Append("{\"id\":\"").Append(JsonEncodedText.Encode(brn.ClientId).ToString()).Append('"') // AOT-safe (no reflection serializer)
+              .Append(",\"owner\":").Append(brn.ClientId == ownerClientId ? "true" : "false")
+              .Append(",\"primary\":").Append(brn.ClientId == primaryClientId ? "true" : "false")
+              .Append(",\"name\":\"").Append(JsonEncodedText.Encode(brn.UserName).ToString()).Append('"');
+            if (brn.ClientId == LentBy && LentBy.Length > 0 && primaryClientId == ownerClientId)
+                sb.Append(",\"lender\":true"); // may take control back (SetPrimary)
+            sb.Append('}');
         }
 
         public IPC(CancellationToken token, ILogger<RemoteWebViewService> logger, bool enableMirrors)

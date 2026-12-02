@@ -144,6 +144,69 @@ public class PingShutdownTests
         Assert.Null(shutdown.TakeHandoff(id));
     }
 
+    [Fact]
+    public async Task A_bound_shutdown_still_tells_the_app_while_that_registration_is_running()
+    {
+        var (services, id, state, app) = BoundSession();
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, new ConcurrentDictionary<string, Channel<string>>(), services);
+
+        await shutdown.Shutdown(id, state, SessionEndReason.PingStreamClosed);
+
+        Assert.Contains("shutdown:", app.Messages);
+        Assert.False(services.ContainsKey(id));
+        Assert.Equal(SessionEndReason.PingStreamClosed, state.EndReason);
+    }
+
+    [Fact]
+    public async Task A_bound_shutdown_does_not_write_to_the_app_after_that_registration_was_cancelled()
+    {
+        var (services, id, state, app) = BoundSession();
+        state.Cancel();
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, new ConcurrentDictionary<string, Channel<string>>(), services);
+
+        await shutdown.Shutdown(id, state, SessionEndReason.PingStreamClosed);
+
+        Assert.DoesNotContain("shutdown:", app.Messages);
+        Assert.False(services.ContainsKey(id));
+        Assert.Equal(SessionEndReason.PingStreamClosed, state.EndReason);
+    }
+
+    [Fact]
+    public async Task An_unbound_shutdown_still_tells_the_app_after_the_registration_was_cancelled()
+    {
+        var (services, id, state, app) = BoundSession();
+        state.Cancel();
+        var shutdown = new ShutdownService(NullLogger<RemoteWebViewService>.Instance, new ConcurrentDictionary<string, Channel<string>>(), services);
+
+        await shutdown.Shutdown(id, SessionEndReason.RequestedByApp);
+
+        Assert.Contains("shutdown:", app.Messages);
+        Assert.False(services.ContainsKey(id));
+    }
+
+    private static (ConcurrentDictionary<string, TaskCompletionSource<ServiceState>> Services, string Id, ServiceState State, RecordingAppWriter App) BoundSession()
+    {
+        var services = new ConcurrentDictionary<string, TaskCompletionSource<ServiceState>>();
+        var id = Guid.NewGuid().ToString();
+        var state = new ServiceState(NullLogger<RemoteWebViewService>.Instance, false) { Id = id };
+        var app = new RecordingAppWriter();
+        state.IPC.ClientResponseStream = app;
+        services[id] = Ready(state);
+        return (services, id, state, app);
+    }
+
+    private sealed class RecordingAppWriter : IServerStreamWriter<WebMessageResponse>
+    {
+        public List<string> Messages { get; } = [];
+        public WriteOptions? WriteOptions { get; set; }
+        public Task WriteAsync(WebMessageResponse message)
+        {
+            Messages.Add(message.Response);
+            return Task.CompletedTask;
+        }
+        public Task WriteAsync(WebMessageResponse message, CancellationToken cancellationToken) => WriteAsync(message);
+    }
+
     private sealed class NullStringWriter : IServerStreamWriter<StringRequest>
     {
         public WriteOptions? WriteOptions { get; set; }
