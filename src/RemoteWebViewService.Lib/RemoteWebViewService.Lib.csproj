@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
+    <Features>runtime-async=on</Features>
     <OutputType>Library</OutputType>
     <AssemblyName>PeakSWC.RemoteWebViewService.Lib</AssemblyName>
     <RootNamespace>PeakSWC.RemoteWebView</RootNamespace>

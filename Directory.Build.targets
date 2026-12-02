@@ -1,4 +1,11 @@
 <Project>
+  <!-- Test code is net11-only. Opt its async methods into Runtime Async without changing the published app assemblies. -->
+  <PropertyGroup Condition="('$(IsTestProject)' == 'true' Or '$(MSBuildProjectName)' == 'PerfRegression') And $([System.String]::Copy('$(TargetFramework)').StartsWith('net11.0'))">
+    <_OriginalFeatures>$(Features)</_OriginalFeatures>
+    <Features Condition="'$(_OriginalFeatures)' == ''">runtime-async=on</Features>
+    <Features Condition="'$(_OriginalFeatures)' != '' and !$([System.String]::Copy('$(_OriginalFeatures)').Contains('runtime-async='))">$(_OriginalFeatures);runtime-async=on</Features>
+  </PropertyGroup>
+
   <!-- The Microsoft.Web.WebView2 package adds its WPF assembly (Microsoft.Web.WebView2.Wpf.dll) to every project that gets the package,
        directly or through a project reference. In a project that is not WPF that reference is unused and only produces MSB3277
        "conflict between WindowsBase 4.0.0.0 and 5.0.0.0" (several per project, each with a long explanation). A project that does not use

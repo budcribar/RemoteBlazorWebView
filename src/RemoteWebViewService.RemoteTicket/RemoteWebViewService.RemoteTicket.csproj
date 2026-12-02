@@ -3,6 +3,7 @@
        live on a separate host. This project is not part of the native (AOT) NoAuthorization relay. -->
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
+    <Features>runtime-async=on</Features>
     <AssemblyName>PeakSWC.RemoteWebViewService.RemoteTicket</AssemblyName>
     <RootNamespace>PeakSWC.RemoteWebView</RootNamespace>
     <Nullable>enable</Nullable>

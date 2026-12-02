@@ -4,6 +4,7 @@
        configuration but NoAuthorization. -->
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
+    <Features>runtime-async=on</Features>
     <AssemblyName>PeakSWC.RemoteWebViewService.AzureB2C</AssemblyName>
     <RootNamespace>PeakSWC.RemoteWebView</RootNamespace>
     <Nullable>enable</Nullable>
