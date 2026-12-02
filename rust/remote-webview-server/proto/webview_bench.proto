@@ -1,0 +1,40 @@
+syntax = "proto3";
+package webview;
+
+// Wire-compatible subset of src/Protos/webview.proto used by the core file relay.
+// The field numbers and RPC paths match WebViewIPC in the .NET server.
+message CreateWebViewRequest {
+  string id = 1;
+  string htmlHostPath = 2;
+  string markup = 3;
+  string group = 4;
+  int32 pid = 5;
+  string processName = 6;
+  string hostName = 7;
+  bool enableMirrors = 8;
+  string voiceHostKey = 9;
+  string ownerKey = 10;
+  bool participantEvents = 11;
+  string appKey = 12;
+}
+message WebMessageResponse { string response = 1; string url = 2; string cookies = 3; }
+message FileMetadata { int64 length = 1; int64 lastModified = 2; int32 status_code = 3; string e_tag = 4; }
+message FileData { bytes file_chunk = 1; }
+message Init { string htmlHostPath = 1; }
+message ClientFileReadResponse {
+  string client_id = 1;
+  string request_id = 2;
+  string path = 3;
+  oneof response { Init init = 4; FileMetadata metadata = 5; FileData file_data = 6; }
+}
+message ServerFileReadRequest {
+  string client_id = 1;
+  string request_id = 2;
+  string path = 3;
+  enum RequestType { MetaData = 0; FileData = 1; }
+  RequestType request_type = 4;
+}
+service WebViewIPC {
+  rpc CreateWebView(CreateWebViewRequest) returns (stream WebMessageResponse);
+  rpc RequestClientFileRead(stream ClientFileReadResponse) returns (stream ServerFileReadRequest);
+}

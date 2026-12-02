@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <Configurations>Debug;Release;NoAuthorization</Configurations>
+    <Platforms>AnyCPU</Platforms>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+    <Protobuf Include="../../Protos/webview.proto" GrpcServices="Client" Link="Protos/webview.proto" />
+    <Protobuf Include="../../Protos/agent.proto" GrpcServices="Client" Link="Protos/agent.proto" />
+    <!-- Compile the production file client into the benchmark without pulling in its unrelated WebAssembly JS bundle. -->
+    <Compile Include="../../RemoteWebView/ClientFileSyncManager.cs" Link="ClientFileSyncManager.cs" />
+    <Compile Include="../../RemoteWebView/EtagGenerator.cs" Link="EtagGenerator.cs" />
+    <Compile Include="../../RemoteWebView/StaticContentCacheControl.cs" Link="StaticContentCacheControl.cs" />
+    <Compile Include="../../SharedSource/HostAddressHelper.cs" Link="HostAddressHelper.cs" />
+  </ItemGroup>
+</Project>

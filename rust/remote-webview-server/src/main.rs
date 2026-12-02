@@ -1,0 +1,4266 @@
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    env,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path as AxumPath, Query, RawQuery, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use bytes::Bytes;
+use notify::{Event, RecursiveMode, Watcher};
+use sha2::Digest;
+use std::path::Path;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use tonic::{Request, Response as GrpcResponse, Status, Streaming, transport::Server};
+use tracing::{Event as TraceEvent, Subscriber, info, warn};
+use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
+use uuid::Uuid;
+
+pub mod webview {
+    tonic::include_proto!("webview");
+}
+
+pub mod agent {
+    tonic::include_proto!("rwvagent");
+}
+
+use webview::{
+    CacheRequest, ClientFileReadResponse, ClientResponse, ClientResponseList, ClientState,
+    ConnectionResponse, CreateWebViewRequest, FileChangedNotification, FileChunk, FileData,
+    FileMetadata, IdArrayResponse, IdMessageRequest, LoggedEventResponse, PingMessageRequest,
+    PingMessageResponse, ReceiveMessageRequest, RestartRequest, SendMessageRequest,
+    SendMessageResponse, SendSequenceMessageRequest, ServerFileReadRequest, ServerResponse,
+    SetPrimaryRequest, StringRequest, TaskResponse, UserMessageRequest, UserRequest, UserResponse,
+    WatchFileRequest, WatchFileResponse, WebMessageResponse,
+    browser_ipc_server::{BrowserIpc, BrowserIpcServer},
+    client_file_read_response::Response as FileClientResponse,
+    client_ipc_server::{ClientIpc, ClientIpcServer},
+    file_watcher_ipc_server::{FileWatcherIpc, FileWatcherIpcServer},
+    watch_file_response::Response as WatchResponse,
+    web_view_ipc_server::{WebViewIpc, WebViewIpcServer},
+};
+
+type Sessions = Arc<RwLock<HashMap<String, Arc<Session>>>>;
+type Outbound = Pin<Box<dyn Stream<Item = Result<ServerFileReadRequest, Status>> + Send>>;
+type CreateOutbound = Pin<Box<dyn Stream<Item = Result<WebMessageResponse, Status>> + Send>>;
+type PingOutbound = Pin<Box<dyn Stream<Item = Result<PingMessageResponse, Status>> + Send>>;
+type WatchOutbound = Pin<Box<dyn Stream<Item = Result<WatchFileResponse, Status>> + Send>>;
+type BrowserOutbound = Pin<Box<dyn Stream<Item = Result<StringRequest, Status>> + Send>>;
+type ClientListOutbound = Pin<Box<dyn Stream<Item = Result<ClientResponseList, Status>> + Send>>;
+type AgentHubOutbound = Pin<Box<dyn Stream<Item = Result<agent::HubCommand, Status>> + Send>>;
+type AgentListOutbound = Pin<Box<dyn Stream<Item = Result<agent::AgentList, Status>> + Send>>;
+type LaunchOutbound = Pin<Box<dyn Stream<Item = Result<agent::LaunchProgress, Status>> + Send>>;
+type UpdateOutbound = Pin<Box<dyn Stream<Item = Result<agent::UpdateRpcdProgress, Status>> + Send>>;
+type MetricsOutbound = Pin<Box<dyn Stream<Item = Result<agent::MetricsUpload, Status>> + Send>>;
+type AlertsOutbound = Pin<Box<dyn Stream<Item = Result<agent::AlertUpload, Status>> + Send>>;
+
+struct BrowserClient {
+    key: String,
+    owner: bool,
+}
+
+struct Session {
+    id: String,
+    html_host_path: RwLock<String>,
+    markup: String,
+    process_name: String,
+    host_name: String,
+    group: String,
+    app_key: String,
+    owner_key: String,
+    owner_token: RwLock<String>,
+    enable_mirrors: bool,
+    create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
+    browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
+    clients: Mutex<HashMap<String, BrowserClient>>,
+    owner_client_id: RwLock<String>,
+    primary_client_id: RwLock<String>,
+    owner_control_initialized: std::sync::atomic::AtomicBool,
+    lent_by: RwLock<String>,
+    control_change: Mutex<()>,
+    sequence: Mutex<(u32, BTreeMap<u32, SendSequenceMessageRequest>)>,
+    in_use: std::sync::atomic::AtomicBool,
+    file_tx: RwLock<Option<mpsc::Sender<ServerFileReadRequest>>>,
+    pending: Mutex<HashMap<String, Pending>>,
+    file_cache: Mutex<HashMap<String, CachedFile>>,
+    started: Instant,
+    total_files_read: std::sync::atomic::AtomicI32,
+    total_bytes_read: std::sync::atomic::AtomicI64,
+    ping_active: std::sync::atomic::AtomicBool,
+}
+
+struct CachedFile {
+    etag: String,
+    bytes: Bytes,
+    expires_at: tokio::time::Instant,
+}
+
+enum Pending {
+    Metadata(oneshot::Sender<FileMetadata>),
+    FileData(mpsc::Sender<Bytes>),
+}
+
+#[derive(Clone)]
+struct AppState {
+    sessions: Sessions,
+    client_cache: Arc<std::sync::atomic::AtomicBool>,
+    server_cache: Arc<std::sync::atomic::AtomicBool>,
+    cache_timeout: Duration,
+    client_events: tokio::sync::broadcast::Sender<()>,
+    started: std::time::Instant,
+    grpc_public_uri: String,
+    http_requests: Arc<std::sync::atomic::AtomicU64>,
+    grpc_streams: Arc<std::sync::atomic::AtomicU64>,
+    event_log: Arc<std::sync::Mutex<VecDeque<(SystemTime, Vec<String>)>>>,
+    process_metrics: Arc<std::sync::Mutex<(Instant, ProcessMetrics)>>,
+    agents: Arc<RwLock<HashMap<String, AgentRecord>>>,
+    agent_events: tokio::sync::broadcast::Sender<()>,
+    agent_connection_id: Arc<std::sync::atomic::AtomicU64>,
+    enrollment_keys: Vec<String>,
+    require_agent_keys: bool,
+    admin_key: Option<String>,
+    authorization_enabled: bool,
+    ticket_authority: Option<String>,
+    ticket_secret: Option<String>,
+    ticket_login_url: Option<String>,
+    allow_unregistered_groups: bool,
+    group_cache: Arc<Mutex<HashMap<String, (Instant, RemoteTicketGroupInfo)>>>,
+    http_client: reqwest::Client,
+    latest_release: Arc<RwLock<Option<agent::ReleaseAvailableCommand>>>,
+    launches: Arc<Mutex<HashMap<String, AgentLaunch>>>,
+    launch_events: tokio::sync::broadcast::Sender<()>,
+    public_base_url: Option<String>,
+    metrics_events: tokio::sync::broadcast::Sender<agent::MetricsUpload>,
+    alert_events: tokio::sync::broadcast::Sender<agent::AlertUpload>,
+    update_state: Arc<Mutex<AgentUpdateState>>,
+    update_events: tokio::sync::broadcast::Sender<()>,
+}
+
+struct AgentRecord {
+    info: agent::AgentInfo,
+    commands: mpsc::Sender<agent::HubCommand>,
+    token_hash: Option<[u8; 32]>,
+    connection_id: u64,
+    disconnect: tokio::sync::watch::Sender<bool>,
+}
+
+struct AgentLaunch {
+    machine_id: String,
+    progress: agent::LaunchProgress,
+    updated: SystemTime,
+}
+
+struct AgentUpdate {
+    machine_id: String,
+    progress: agent::UpdateRpcdProgress,
+    updated: SystemTime,
+}
+
+struct PendingUpdateAck {
+    ignore_request_id: Option<String>,
+    sender: oneshot::Sender<agent::UpdateRpcdProgress>,
+}
+
+#[derive(Default)]
+struct AgentUpdateState {
+    updates: HashMap<String, AgentUpdate>,
+    latest_by_machine: HashMap<String, String>,
+    latest_status_by_machine: HashMap<String, agent::UpdateRpcdProgress>,
+    pending: HashMap<String, PendingUpdateAck>,
+}
+
+struct AgentHubService {
+    state: AppState,
+}
+
+struct AgentAdminService {
+    state: AppState,
+}
+
+#[derive(Default)]
+struct AgentAdminAccess {
+    admin_key_valid: bool,
+    group_scope: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketAuthorizeRequest<'a> {
+    enrollment_key: Option<&'a str>,
+    ticket: Option<&'a str>,
+    agent_id: Option<&'a str>,
+    agent_token: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketAuthorizeResponse {
+    accepted: bool,
+    #[serde(default)]
+    group: String,
+    denial_reason: Option<String>,
+    role: Option<String>,
+    unattended_authorized: Option<bool>,
+    issued_agent_token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteTicketPayload {
+    oid: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    exp: i64,
+}
+
+#[derive(serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RemoteTicketGroupInfo {
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    max_concurrent_sessions: i32,
+}
+
+async fn remote_ticket_group(
+    state: &AppState,
+    group: &str,
+) -> Result<Option<RemoteTicketGroupInfo>, ()> {
+    if let Some((expires, info)) = state.group_cache.lock().await.get(group).cloned() {
+        if expires > Instant::now() {
+            return Ok(Some(info));
+        }
+    }
+    let (Some(authority), Some(secret)) = (&state.ticket_authority, &state.ticket_secret) else {
+        return Err(());
+    };
+    let encoded_group =
+        percent_encoding::utf8_percent_encode(group, percent_encoding::NON_ALPHANUMERIC);
+    let response = state
+        .http_client
+        .get(format!(
+            "{}/api/relay/groups/{encoded_group}",
+            authority.trim_end_matches('/')
+        ))
+        .header("X-Relay-Secret", secret)
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(());
+    }
+    let info: RemoteTicketGroupInfo = response.json().await.map_err(|_| ())?;
+    state.group_cache.lock().await.insert(
+        group.to_owned(),
+        (Instant::now() + Duration::from_secs(30), info.clone()),
+    );
+    Ok(Some(info))
+}
+
+fn read_remote_ticket(token: &str, signing_key: &str) -> Option<RemoteTicketPayload> {
+    use base64::Engine;
+    use hmac::Mac;
+    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+    if token.len() > 16_384 {
+        return None;
+    }
+    let (body_part, signature_part) = token.trim().split_once('.')?;
+    if body_part.is_empty() || signature_part.is_empty() {
+        return None;
+    }
+    let decode = |part: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
+            .ok()
+    };
+    let signature = decode(signature_part)?;
+    let body = decode(body_part)?;
+    let mut mac = HmacSha256::new_from_slice(signing_key.as_bytes()).ok()?;
+    mac.update(body_part.as_bytes());
+    mac.verify_slice(&signature).ok()?;
+    let payload: RemoteTicketPayload = serde_json::from_slice(&body).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    (!payload.oid.trim().is_empty() && payload.exp > now).then_some(payload)
+}
+
+fn remote_ticket_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-relay-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            headers
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| cookie_value_from_string(value, "rwv-relay-ticket"))
+        })
+}
+
+fn remote_ticket_allows_session(state: &AppState, headers: &HeaderMap, group: &str) -> bool {
+    if !state.authorization_enabled {
+        return true;
+    }
+    let (Some(ticket), Some(secret)) = (
+        remote_ticket_from_headers(headers),
+        state.ticket_secret.as_deref(),
+    ) else {
+        return false;
+    };
+    read_remote_ticket(&ticket, secret)
+        .is_some_and(|payload| payload.groups.iter().any(|allowed| allowed == group))
+}
+
+async fn browser_call_allowed(
+    state: &AppState,
+    metadata: &tonic::metadata::MetadataMap,
+    session: &Session,
+    owner_token: Option<&str>,
+    client_id: Option<&str>,
+    client_key: Option<&str>,
+) -> bool {
+    if !state.authorization_enabled {
+        return true;
+    }
+    if let Some(owner_token) = owner_token {
+        let expected = session.owner_token.read().await;
+        if !expected.is_empty() && constant_time_eq(expected.as_bytes(), owner_token.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(cookie_header) = metadata.get("cookie").and_then(|value| value.to_str().ok()) {
+        let cookie = cookie_value_from_string(cookie_header, &format!("rbwv-owner-{}", session.id));
+        let expected = session.owner_token.read().await;
+        if cookie
+            .as_deref()
+            .is_some_and(|value| constant_time_eq(expected.as_bytes(), value.as_bytes()))
+        {
+            return true;
+        }
+    }
+    if let (Some(client_id), Some(client_key)) = (client_id, client_key) {
+        let owner_id = session.owner_client_id.read().await.clone();
+        if owner_id == client_id
+            && session
+                .clients
+                .lock()
+                .await
+                .get(client_id)
+                .is_some_and(|client| client.key == client_key)
+        {
+            return true;
+        }
+    }
+    let Some(ticket) = remote_ticket_from_metadata(metadata) else {
+        return false;
+    };
+    let Some(payload) = state
+        .ticket_secret
+        .as_deref()
+        .and_then(|secret| read_remote_ticket(&ticket, secret))
+    else {
+        return false;
+    };
+    payload.groups.iter().any(|group| group == &session.group)
+}
+
+fn remote_ticket_is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    if !state.authorization_enabled {
+        return true;
+    }
+    let (Some(ticket), Some(secret)) = (
+        remote_ticket_from_headers(headers),
+        state.ticket_secret.as_deref(),
+    ) else {
+        return false;
+    };
+    read_remote_ticket(&ticket, secret).is_some()
+}
+
+fn ticket_challenge(state: &AppState, headers: &HeaderMap, return_url: &str) -> Response<Body> {
+    let Some(login_url) = state
+        .ticket_login_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+    else {
+        return text_response(StatusCode::UNAUTHORIZED, "Sign in to continue.");
+    };
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|value| value.to_str().ok());
+    let original = host.map_or_else(
+        || return_url.to_owned(),
+        |host| format!("{scheme}://{host}{return_url}"),
+    );
+    let encoded = url::form_urlencoded::byte_serialize(original.as_bytes()).collect::<String>();
+    let separator = if login_url.contains('?') { '&' } else { '?' };
+    redirect(&format!("{login_url}{separator}returnUrl={encoded}"))
+}
+
+fn session_access_denied(
+    state: &AppState,
+    headers: &HeaderMap,
+    return_url: &str,
+) -> Response<Body> {
+    if remote_ticket_is_authenticated(state, headers) {
+        text_response(
+            StatusCode::FORBIDDEN,
+            "You do not have access to this session.",
+        )
+    } else {
+        ticket_challenge(state, headers, return_url)
+    }
+}
+
+async fn authorize_agent_enrollment(
+    state: &AppState,
+    key: &str,
+    machine_id: &str,
+    agent_token: &str,
+) -> Result<(String, Option<String>), Status> {
+    let (Some(authority), Some(secret)) = (&state.ticket_authority, &state.ticket_secret) else {
+        return Err(Status::failed_precondition(
+            "RemoteTicket authorization is not configured",
+        ));
+    };
+    let response = state
+        .http_client
+        .post(format!(
+            "{}/api/relay/agents/authorize",
+            authority.trim_end_matches('/')
+        ))
+        .header("X-Relay-Secret", secret)
+        .json(&TicketAuthorizeRequest {
+            enrollment_key: Some(key),
+            ticket: None,
+            agent_id: Some(machine_id),
+            agent_token: Some(agent_token),
+        })
+        .send()
+        .await
+        .map_err(|_| Status::unavailable("The relay authority could not be reached."))?;
+    if !response.status().is_success() {
+        return Err(Status::permission_denied(
+            "The relay authority could not be reached.",
+        ));
+    }
+    let result: TicketAuthorizeResponse = response
+        .json()
+        .await
+        .map_err(|_| Status::unavailable("The relay authority could not be reached."))?;
+    if !result.accepted {
+        return Err(Status::permission_denied(
+            result
+                .denial_reason
+                .as_deref()
+                .unwrap_or("The enrollment key was not accepted"),
+        ));
+    }
+    Ok((result.group, result.issued_agent_token))
+}
+
+async fn authorize_agent_admin(
+    state: &AppState,
+    metadata: &tonic::metadata::MetadataMap,
+    mutation: bool,
+) -> Result<AgentAdminAccess, Status> {
+    if state.authorization_enabled {
+        let ticket = remote_ticket_from_metadata(metadata);
+        let Some(ticket) = ticket else {
+            return Err(Status::unauthenticated("Sign in to continue."));
+        };
+        let (Some(authority), Some(secret)) = (&state.ticket_authority, &state.ticket_secret)
+        else {
+            return Err(Status::failed_precondition(
+                "RemoteTicket authorization is not configured",
+            ));
+        };
+        let response = state
+            .http_client
+            .post(format!(
+                "{}/api/relay/agents/authorize",
+                authority.trim_end_matches('/')
+            ))
+            .header("X-Relay-Secret", secret)
+            .json(&TicketAuthorizeRequest {
+                enrollment_key: None,
+                ticket: Some(&ticket),
+                agent_id: None,
+                agent_token: None,
+            })
+            .send()
+            .await
+            .map_err(|_| Status::unavailable("The relay authority could not be reached."))?;
+        if !response.status().is_success() {
+            return Err(Status::permission_denied(
+                "The relay authority could not be reached.",
+            ));
+        }
+        let result: TicketAuthorizeResponse = response
+            .json()
+            .await
+            .map_err(|_| Status::unavailable("The relay authority could not be reached."))?;
+        if !result.accepted {
+            return Err(Status::permission_denied(
+                result.denial_reason.as_deref().unwrap_or("Access denied"),
+            ));
+        }
+        let unattended = result.unattended_authorized.unwrap_or_else(|| {
+            result.role.as_deref().is_none_or(|role| {
+                ["owner", "tech", "admin", "operator"]
+                    .iter()
+                    .any(|allowed| role.eq_ignore_ascii_case(allowed))
+            })
+        });
+        let privileged_role = result.role.as_deref().is_some_and(|role| {
+            role.eq_ignore_ascii_case("service") || role.eq_ignore_ascii_case("admin")
+        });
+        if mutation
+            && result.group.is_empty()
+            && !unattended
+            && !privileged_role
+            && state.admin_key.is_some()
+        {
+            return Err(Status::permission_denied("Admin key required"));
+        }
+        return Ok(AgentAdminAccess {
+            admin_key_valid: unattended,
+            group_scope: (!result.group.is_empty()).then_some(result.group),
+        });
+    }
+    let supplied = metadata
+        .get("x-admin-key")
+        .and_then(|value| value.to_str().ok());
+    let valid = state
+        .admin_key
+        .as_deref()
+        .zip(supplied)
+        .is_some_and(|(expected, supplied)| {
+            constant_time_eq(expected.as_bytes(), supplied.as_bytes())
+        });
+    if mutation && state.admin_key.is_some() && !valid {
+        return Err(Status::permission_denied("Admin key required"));
+    }
+    Ok(AgentAdminAccess {
+        admin_key_valid: valid,
+        ..Default::default()
+    })
+}
+
+fn cookie_value_from_string(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|pair| {
+        let (key, value) = pair.trim().split_once('=')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+fn remote_ticket_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    metadata
+        .get("x-relay-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            metadata
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| cookie_value_from_string(value, "rwv-relay-ticket"))
+        })
+}
+
+async fn agent_list_snapshot(state: &AppState, group_scope: Option<&str>) -> agent::AgentList {
+    let agents = state.agents.read().await;
+    let mut agents = agents
+        .values()
+        .filter(|record| {
+            group_scope.is_none_or(|group| record.info.group.eq_ignore_ascii_case(group))
+        })
+        .map(|record| record.info.clone())
+        .collect::<Vec<_>>();
+    agents.sort_by(|left, right| {
+        right
+            .online
+            .cmp(&left.online)
+            .then_with(|| {
+                left.machine_name
+                    .to_lowercase()
+                    .cmp(&right.machine_name.to_lowercase())
+            })
+            .then_with(|| {
+                left.machine_id
+                    .to_lowercase()
+                    .cmp(&right.machine_id.to_lowercase())
+            })
+    });
+    agent::AgentList { agents }
+}
+
+async fn ensure_agent_scope(
+    state: &AppState,
+    machine_id: &str,
+    group_scope: Option<&str>,
+) -> Result<(), Status> {
+    let agents = state.agents.read().await;
+    let visible = agents.get(machine_id).is_some_and(|record| {
+        group_scope.is_none_or(|group| record.info.group.eq_ignore_ascii_case(group))
+    });
+    if visible {
+        Ok(())
+    } else {
+        Err(Status::not_found(
+            "That computer isn't registered with the relay",
+        ))
+    }
+}
+
+#[tonic::async_trait]
+impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
+    type WatchAgentsStream = AgentListOutbound;
+    type WatchLaunchStream = LaunchOutbound;
+    type WatchUpdateRpcdStream = UpdateOutbound;
+    type WatchMetricsStream = MetricsOutbound;
+    type WatchAlertsStream = AlertsOutbound;
+
+    async fn get_agents(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<agent::AgentList>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        Ok(GrpcResponse::new(
+            agent_list_snapshot(&self.state, access.group_scope.as_deref()).await,
+        ))
+    }
+
+    async fn watch_agents(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<Self::WatchAgentsStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let mut events = self.state.agent_events.subscribe();
+        let state = self.state.clone();
+        let group_scope = access.group_scope;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            if tx
+                .send(Ok(agent_list_snapshot(&state, group_scope.as_deref()).await))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = interval.tick() => {},
+                    event = events.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                if tx
+                    .send(Ok(agent_list_snapshot(&state, group_scope.as_deref()).await))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn start_session(
+        &self,
+        request: Request<agent::StartSessionRequest>,
+    ) -> Result<GrpcResponse<agent::StartSessionResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let admin_key_valid = access.admin_key_valid;
+        let request = request.into_inner();
+        if request.machine_id.trim().is_empty() {
+            return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                error: "No computer was chosen".into(),
+                ..Default::default()
+            }));
+        }
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let Some(base_url) = self.state.public_base_url.clone() else {
+            return Err(Status::failed_precondition(
+                "PUBLIC_BASE_URL must be configured to start an agent session",
+            ));
+        };
+        let (info, commands) = {
+            let agents = self.state.agents.read().await;
+            let Some(record) = agents.get(&request.machine_id) else {
+                return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                    error: "That computer isn't registered with the relay".into(),
+                    ..Default::default()
+                }));
+            };
+            if !record.info.online {
+                return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                    error: "That computer is offline".into(),
+                    ..Default::default()
+                }));
+            }
+            if record.info.session_running {
+                return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                    error: "A session is already running".into(),
+                    ..Default::default()
+                }));
+            }
+            (record.info.clone(), record.commands.clone())
+        };
+        {
+            let launches = self.state.launches.lock().await;
+            let already_starting = launches.values().any(|launch| {
+                launch.machine_id.eq_ignore_ascii_case(&request.machine_id)
+                    && !launch_is_final(launch.progress.stage)
+                    && SystemTime::now()
+                        .duration_since(launch.updated)
+                        .unwrap_or_default()
+                        < Duration::from_secs(180)
+            });
+            if already_starting {
+                return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                    error: "A start is already in progress for that computer".into(),
+                    ..Default::default()
+                }));
+            }
+        }
+        let require_consent = !admin_key_valid || !request.unattended || info.consent_ceiling != 1;
+        let request_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let mut conditions = request.conditions;
+        if let Some(value) = conditions.as_mut() {
+            value.min_idle_minutes = value.min_idle_minutes.clamp(0, 240);
+            value.window_start_minute = value.window_start_minute.clamp(0, 1439);
+            value.window_end_minute = value.window_end_minute.clamp(0, 1439);
+            if !value.require_ac_power
+                && value.min_idle_minutes == 0
+                && value.window_start_minute == value.window_end_minute
+            {
+                conditions = None;
+            }
+        }
+        let hidden = request.hidden && !require_consent;
+        let launch = agent::LaunchCommand {
+            request_id: request_id.clone(),
+            session_id: session_id.clone(),
+            server_url: base_url.clone(),
+            requester: if request.requester.trim().is_empty() {
+                "Someone".into()
+            } else {
+                request.requester.trim().into()
+            },
+            require_consent,
+            group: info.group.clone(),
+            hidden,
+            conditions: if hidden { conditions } else { None },
+        };
+        let mut launches = self.state.launches.lock().await;
+        launches.insert(
+            request_id.clone(),
+            AgentLaunch {
+                machine_id: request.machine_id,
+                progress: agent::LaunchProgress {
+                    request_id: request_id.clone(),
+                    stage: agent::LaunchStage::StageQueued as i32,
+                    detail: "Sent to the computer".into(),
+                    session_id: session_id.clone(),
+                    percent: 0,
+                },
+                updated: SystemTime::now(),
+            },
+        );
+        drop(launches);
+        self.state.launch_events.send(()).ok();
+        if commands
+            .send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::Launch(launch)),
+            })
+            .await
+            .is_err()
+        {
+            self.state.launches.lock().await.remove(&request_id);
+            return Ok(GrpcResponse::new(agent::StartSessionResponse {
+                error: "That computer is offline".into(),
+                ..Default::default()
+            }));
+        }
+        Ok(GrpcResponse::new(agent::StartSessionResponse {
+            accepted: true,
+            request_id,
+            session_id: session_id.clone(),
+            app_url: format!("{base_url}/mirror/{session_id}"),
+            error: String::new(),
+        }))
+    }
+
+    async fn watch_launch(
+        &self,
+        request: Request<agent::WatchLaunchRequest>,
+    ) -> Result<GrpcResponse<Self::WatchLaunchStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let request_id = request.into_inner().request_id;
+        let mut events = self.state.launch_events.subscribe();
+        let initial = self
+            .state
+            .launches
+            .lock()
+            .await
+            .get(&request_id)
+            .map(|launch| launch.progress.clone())
+            .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
+        let machine_id = self
+            .state
+            .launches
+            .lock()
+            .await
+            .get(&request_id)
+            .map(|launch| launch.machine_id.clone())
+            .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
+        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
+        let (tx, rx) = mpsc::channel(8);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            if tx.send(Ok(initial.clone())).await.is_err() || launch_watch_terminal(initial.stage) {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                let Some(progress) = state
+                    .launches
+                    .lock()
+                    .await
+                    .get(&request_id)
+                    .map(|launch| launch.progress.clone())
+                else {
+                    break;
+                };
+                if tx.send(Ok(progress.clone())).await.is_err()
+                    || launch_watch_terminal(progress.stage)
+                {
+                    break;
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn cancel_launch(
+        &self,
+        request: Request<agent::CancelCommand>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request_id = request.into_inner().request_id;
+        let machine_id = {
+            let launches = self.state.launches.lock().await;
+            let launch = launches
+                .get(&request_id)
+                .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
+            if launch_is_final(launch.progress.stage) {
+                return Ok(GrpcResponse::new(()));
+            }
+            launch.machine_id.clone()
+        };
+        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
+        let command_tx = self
+            .state
+            .agents
+            .read()
+            .await
+            .get(&machine_id)
+            .map(|record| record.commands.clone())
+            .ok_or_else(|| Status::not_found("That computer isn't registered with the relay"))?;
+        if command_tx
+            .send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::Cancel(agent::CancelCommand {
+                    request_id,
+                })),
+            })
+            .await
+            .is_err()
+        {
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        Ok(GrpcResponse::new(()))
+    }
+
+    async fn end_session(
+        &self,
+        request: Request<agent::EndSessionRequest>,
+    ) -> Result<GrpcResponse<agent::EndSessionResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let machine_id = request.into_inner().machine_id;
+        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
+        let agents = self.state.agents.read().await;
+        let Some(record) = agents.get(&machine_id) else {
+            return Ok(GrpcResponse::new(agent::EndSessionResponse {
+                outcome: 5,
+                ..Default::default()
+            }));
+        };
+        let info = record.info.clone();
+        let command_tx = record.commands.clone();
+        drop(agents);
+        let launches = self.state.launches.lock().await;
+        let launch = launches
+            .values()
+            .filter(|launch| {
+                launch.machine_id.eq_ignore_ascii_case(&machine_id)
+                    && !launch_is_final(launch.progress.stage)
+            })
+            .max_by_key(|launch| launch.updated)
+            .map(|launch| launch.progress.clone());
+        let Some(launch) = launch else {
+            return Ok(GrpcResponse::new(agent::EndSessionResponse {
+                outcome: if info.session_running { 3 } else { 2 },
+                ..Default::default()
+            }));
+        };
+        if !info.online {
+            return Ok(GrpcResponse::new(agent::EndSessionResponse {
+                outcome: 4,
+                request_id: launch.request_id,
+                ..Default::default()
+            }));
+        }
+        let request_id = launch.request_id.clone();
+        drop(launches);
+        command_tx
+            .send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::Cancel(agent::CancelCommand {
+                    request_id: request_id.clone(),
+                })),
+            })
+            .await
+            .map_err(|_| Status::failed_precondition("That computer is offline"))?;
+        Ok(GrpcResponse::new(agent::EndSessionResponse {
+            outcome: 1,
+            request_id,
+            ..Default::default()
+        }))
+    }
+
+    async fn publish_release(
+        &self,
+        request: Request<agent::ReleaseAvailableCommand>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let key_valid = access.admin_key_valid;
+        let request = request.into_inner();
+        if access.group_scope.is_some() {
+            return Err(Status::permission_denied(
+                "Global admin access is required to publish releases.",
+            ));
+        }
+        if self.state.admin_key.is_some() && !key_valid {
+            return Err(Status::permission_denied("Admin key required"));
+        }
+        if request.stable_version.trim().is_empty() && request.prerelease_version.trim().is_empty()
+        {
+            return Ok(GrpcResponse::new(()));
+        }
+        let latest = {
+            let mut latest = self.state.latest_release.write().await;
+            *latest = Some(agent::ReleaseAvailableCommand {
+                stable_version: if request.stable_version.trim().is_empty() {
+                    latest
+                        .as_ref()
+                        .map(|v| v.stable_version.clone())
+                        .unwrap_or_default()
+                } else {
+                    request.stable_version.trim().into()
+                },
+                prerelease_version: if request.prerelease_version.trim().is_empty() {
+                    latest
+                        .as_ref()
+                        .map(|v| v.prerelease_version.clone())
+                        .unwrap_or_default()
+                } else {
+                    request.prerelease_version.trim().into()
+                },
+            });
+            latest.clone().unwrap()
+        };
+        let command_senders = self
+            .state
+            .agents
+            .read()
+            .await
+            .values()
+            .filter(|record| record.info.online)
+            .map(|record| record.commands.clone())
+            .collect::<Vec<_>>();
+        for commands in command_senders {
+            let _ = commands
+                .send(agent::HubCommand {
+                    body: Some(agent::hub_command::Body::ReleaseAvailable(latest.clone())),
+                })
+                .await;
+        }
+        Ok(GrpcResponse::new(()))
+    }
+
+    async fn update_rpcd(
+        &self,
+        request: Request<agent::UpdateRpcdAdminRequest>,
+    ) -> Result<GrpcResponse<agent::UpdateRpcdProgress>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let admin_key_valid = access.admin_key_valid;
+        if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
+        {
+            return Err(Status::failed_precondition(
+                "RPCD updates need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
+            ));
+        }
+        if !admin_key_valid {
+            return Err(Status::permission_denied("Admin key required"));
+        }
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let (machine_id, machine_name, online, command_tx, ignore_request_id) = {
+            let agents = self.state.agents.read().await;
+            let Some(record) = agents.get(&request.machine_id) else {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            };
+            (
+                record.info.machine_id.clone(),
+                record.info.machine_name.clone(),
+                record.info.online,
+                record.commands.clone(),
+                self.state
+                    .update_state
+                    .lock()
+                    .await
+                    .latest_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned(),
+            )
+        };
+        if !online {
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        {
+            let mut updates = self.state.update_state.lock().await;
+            if updates.pending.contains_key(&machine_id) {
+                return Ok(GrpcResponse::new(agent::UpdateRpcdProgress {
+                    stage: "refused".into(),
+                    terminal: true,
+                    detail: "An RPCD update is already in progress.".into(),
+                    error: "An RPCD update is already in progress.".into(),
+                    ..Default::default()
+                }));
+            }
+            updates.pending.insert(
+                machine_id.clone(),
+                PendingUpdateAck {
+                    ignore_request_id,
+                    sender: ack_tx,
+                },
+            );
+        }
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::UpdateRpcd(
+                agent::UpdateRpcdCommand {
+                    request_id: Uuid::new_v4().to_string(),
+                    channel: request.channel.trim().into(),
+                    version: request.version.trim().into(),
+                    approved: request.approved,
+                    approved_by: request.approved_by.trim().into(),
+                },
+            )),
+        };
+        if command_tx.try_send(command).is_err() {
+            self.state
+                .update_state
+                .lock()
+                .await
+                .pending
+                .remove(&machine_id);
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        match tokio::time::timeout(Duration::from_secs(12), ack_rx).await {
+            Ok(Ok(progress)) => Ok(GrpcResponse::new(progress)),
+            Ok(Err(_)) | Err(_) => {
+                self.state
+                    .update_state
+                    .lock()
+                    .await
+                    .pending
+                    .remove(&machine_id);
+                tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD update command was not acknowledged");
+                Err(Status::failed_precondition(
+                    "This agent cannot install RPCD updates.",
+                ))
+            }
+        }
+    }
+    async fn watch_update_rpcd(
+        &self,
+        request: Request<agent::UpdateRpcdWatchRequest>,
+    ) -> Result<GrpcResponse<Self::WatchUpdateRpcdStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let request = request.into_inner();
+        let requested_id = request.request_id.trim().to_owned();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let (machine_id, online, command_tx, initial, terminal) = {
+            let agents = self.state.agents.read().await;
+            let Some(record) = agents.get(&request.machine_id) else {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            };
+            let updates = self.state.update_state.lock().await;
+            let id = if requested_id.is_empty() {
+                updates
+                    .latest_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                requested_id.clone()
+            };
+            if !id.is_empty()
+                && updates.updates.get(&id).is_some_and(|update| {
+                    !update
+                        .machine_id
+                        .eq_ignore_ascii_case(&record.info.machine_id)
+                })
+            {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            }
+            let initial = if id.is_empty() {
+                updates
+                    .latest_status_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned()
+            } else {
+                updates
+                    .updates
+                    .get(&id)
+                    .map(|update| update.progress.clone())
+            };
+            let terminal = initial.as_ref().is_some_and(update_is_terminal);
+            (
+                record.info.machine_id.clone(),
+                record.info.online,
+                record.commands.clone(),
+                initial,
+                terminal,
+            )
+        };
+        if !online && initial.is_none() {
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        if online {
+            let _ = command_tx.try_send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::UpdateRpcdStatus(
+                    agent::UpdateRpcdStatusCommand {
+                        request_id: requested_id.clone(),
+                    },
+                )),
+            });
+        }
+        let events = self.state.update_events.subscribe();
+        let state = self.state.clone();
+        let (tx, rx) = mpsc::channel(16);
+        let id = if requested_id.is_empty() {
+            self.state
+                .update_state
+                .lock()
+                .await
+                .latest_by_machine
+                .get(&machine_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            requested_id
+        };
+        tokio::spawn(async move {
+            let mut events = events;
+            let mut last_sent: Option<agent::UpdateRpcdProgress> = None;
+            if let Some(progress) = initial {
+                last_sent = Some(progress.clone());
+                if tx.send(Ok(progress)).await.is_err() || terminal {
+                    return;
+                }
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                let updates = state.update_state.lock().await;
+                let progress = if id.is_empty() {
+                    updates.latest_status_by_machine.get(&machine_id).cloned()
+                } else {
+                    updates
+                        .updates
+                        .get(&id)
+                        .map(|update| update.progress.clone())
+                };
+                drop(updates);
+                let Some(progress) =
+                    progress.filter(|progress| last_sent.as_ref() != Some(progress))
+                else {
+                    continue;
+                };
+                last_sent = Some(progress.clone());
+                if tx.send(Ok(progress.clone())).await.is_err() || update_is_terminal(&progress) {
+                    break;
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+    async fn cancel_update_rpcd(
+        &self,
+        request: Request<agent::UpdateRpcdWatchRequest>,
+    ) -> Result<GrpcResponse<agent::CancelUpdateRpcdResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        if request.machine_id.trim().is_empty() {
+            return Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
+                error: "No computer was chosen".into(),
+                ..Default::default()
+            }));
+        }
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let command_tx = self
+            .state
+            .agents
+            .read()
+            .await
+            .get(&request.machine_id)
+            .map(|record| record.commands.clone());
+        let Some(command_tx) = command_tx else {
+            return Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
+                error: "That computer isn't registered with the relay".into(),
+                ..Default::default()
+            }));
+        };
+        let sent = command_tx
+            .try_send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::CancelUpdateRpcd(
+                    agent::CancelUpdateRpcdCommand {
+                        request_id: request.request_id.trim().into(),
+                    },
+                )),
+            })
+            .is_ok();
+        Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
+            sent,
+            error: if sent {
+                String::new()
+            } else {
+                "That computer is offline".into()
+            },
+        }))
+    }
+    async fn watch_metrics(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<Self::WatchMetricsStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let group_scope = access.group_scope;
+        let mut events = self.state.metrics_events.subscribe();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(upload) if group_scope.as_deref().is_none_or(|group| upload.group.eq_ignore_ascii_case(group)) => if tx.send(Ok(upload)).await.is_err() { break; },
+                        Ok(_) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+    async fn ack_metrics(
+        &self,
+        request: Request<agent::MetricsAckRequest>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        if request.through_seq > 0 {
+            let command = agent::HubCommand {
+                body: Some(agent::hub_command::Body::MetricsAck(
+                    agent::MetricsAckCommand {
+                        through_seq: request.through_seq,
+                    },
+                )),
+            };
+            try_send_agent_command(&self.state, &request.machine_id, command).await;
+        }
+        Ok(GrpcResponse::new(()))
+    }
+    async fn set_metrics_schedule(
+        &self,
+        request: Request<agent::MetricsScheduleRequest>,
+    ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let Some(mut schedule) = request.schedule else {
+            return Err(Status::invalid_argument("schedule is required"));
+        };
+        if schedule.revision <= 0 {
+            return Ok(GrpcResponse::new(agent::MetricsCommandResponse {
+                sent: false,
+                error: "revision must be positive".into(),
+            }));
+        }
+        schedule.check_ids = schedule
+            .check_ids
+            .into_iter()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| id.trim().chars().take(64).collect())
+            .collect::<Vec<_>>();
+        schedule.check_ids.truncate(16);
+        let response = try_send_agent_command(
+            &self.state,
+            &request.machine_id,
+            agent::HubCommand {
+                body: Some(agent::hub_command::Body::MetricsSchedule(schedule)),
+            },
+        )
+        .await;
+        Ok(GrpcResponse::new(response))
+    }
+    async fn collect_metrics(
+        &self,
+        request: Request<agent::CollectMetricsRequest>,
+    ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::CollectMetrics(
+                agent::CollectMetricsCommand {
+                    request_id: Uuid::new_v4().to_string(),
+                },
+            )),
+        };
+        Ok(GrpcResponse::new(
+            try_send_agent_command(&self.state, &request.machine_id, command).await,
+        ))
+    }
+    async fn watch_alerts(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<Self::WatchAlertsStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let group_scope = access.group_scope;
+        let mut events = self.state.alert_events.subscribe();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(upload) if group_scope.as_deref().is_none_or(|group| upload.group.eq_ignore_ascii_case(group)) => if tx.send(Ok(upload)).await.is_err() { break; },
+                        Ok(_) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+    async fn ack_alerts(
+        &self,
+        request: Request<agent::AlertsAckRequest>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        if request.through_seq > 0 {
+            let command = agent::HubCommand {
+                body: Some(agent::hub_command::Body::AlertsAck(
+                    agent::AlertsAckCommand {
+                        through_seq: request.through_seq,
+                    },
+                )),
+            };
+            try_send_agent_command(&self.state, &request.machine_id, command).await;
+        }
+        Ok(GrpcResponse::new(()))
+    }
+    async fn set_alert_settings(
+        &self,
+        request: Request<agent::AlertSettingsRequest>,
+    ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let Some(mut settings) = request.settings else {
+            return Err(Status::invalid_argument("settings is required"));
+        };
+        if settings.revision <= 0 {
+            return Ok(GrpcResponse::new(agent::MetricsCommandResponse {
+                sent: false,
+                error: "revision must be positive".into(),
+            }));
+        }
+        settings.disabled_kinds = settings
+            .disabled_kinds
+            .into_iter()
+            .filter(|kind| !kind.trim().is_empty())
+            .map(|kind| kind.trim().chars().take(64).collect())
+            .collect::<Vec<_>>();
+        settings.disabled_kinds.truncate(128);
+        settings.low_disk_free_gb = finite_positive(settings.low_disk_free_gb);
+        settings.low_disk_free_percent = finite_positive(settings.low_disk_free_percent);
+        settings.memory_commit_percent = finite_positive(settings.memory_commit_percent);
+        let response = try_send_agent_command(
+            &self.state,
+            &request.machine_id,
+            agent::HubCommand {
+                body: Some(agent::hub_command::Body::AlertSettings(settings)),
+            },
+        )
+        .await;
+        Ok(GrpcResponse::new(response))
+    }
+    async fn set_alert_state(
+        &self,
+        request: Request<agent::AlertStateRequest>,
+    ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        if request.alert_id.trim().is_empty() {
+            return Ok(GrpcResponse::new(agent::MetricsCommandResponse {
+                sent: false,
+                error: "alert_id is required".into(),
+            }));
+        }
+        if request.state != 1 && request.state != 2 {
+            return Ok(GrpcResponse::new(agent::MetricsCommandResponse {
+                sent: false,
+                error: "state must be handled or cleared".into(),
+            }));
+        }
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::AlertState(
+                agent::AlertStateCommand {
+                    alert_id: request.alert_id.trim().chars().take(64).collect(),
+                    state: request.state,
+                },
+            )),
+        };
+        Ok(GrpcResponse::new(
+            try_send_agent_command(&self.state, &request.machine_id, command).await,
+        ))
+    }
+}
+
+async fn try_send_agent_command(
+    state: &AppState,
+    machine_id: &str,
+    command: agent::HubCommand,
+) -> agent::MetricsCommandResponse {
+    if machine_id.trim().is_empty() {
+        return agent::MetricsCommandResponse {
+            error: "No computer was chosen".into(),
+            ..Default::default()
+        };
+    }
+    let Some((online, sender)) = state
+        .agents
+        .read()
+        .await
+        .get(machine_id)
+        .map(|record| (record.info.online, record.commands.clone()))
+    else {
+        return agent::MetricsCommandResponse {
+            error: "That computer isn't registered with the relay".into(),
+            ..Default::default()
+        };
+    };
+    if !online {
+        return agent::MetricsCommandResponse {
+            error: "That computer is offline".into(),
+            ..Default::default()
+        };
+    }
+    match sender.try_send(command) {
+        Ok(()) => agent::MetricsCommandResponse {
+            sent: true,
+            error: String::new(),
+        },
+        Err(_) => agent::MetricsCommandResponse {
+            error: "That computer is offline".into(),
+            ..Default::default()
+        },
+    }
+}
+
+fn finite_positive(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn launch_is_final(stage: i32) -> bool {
+    matches!(stage, 7 | 8 | 9 | 10 | 11)
+}
+
+fn launch_watch_terminal(stage: i32) -> bool {
+    matches!(stage, 6 | 7 | 8 | 9 | 10 | 11)
+}
+
+fn update_is_terminal(progress: &agent::UpdateRpcdProgress) -> bool {
+    progress.terminal
+        || matches!(
+            progress.stage.as_str(),
+            "refused" | "already_up_to_date" | "succeeded" | "failed" | "cancelled"
+        )
+}
+
+async fn sweep_agent_state(state: AppState) {
+    let now = SystemTime::now();
+    let mut agents_changed = false;
+    {
+        let mut agents = state.agents.write().await;
+        agents.retain(|_, record| {
+            let last_seen = record
+                .info
+                .last_seen
+                .as_ref()
+                .and_then(|timestamp| {
+                    UNIX_EPOCH.checked_add(Duration::new(
+                        timestamp.seconds.max(0) as u64,
+                        timestamp.nanos.max(0) as u32,
+                    ))
+                })
+                .unwrap_or(now);
+            let silence = now.duration_since(last_seen).unwrap_or_default();
+            if record.info.online && silence >= Duration::from_secs(90) {
+                record.info.online = false;
+                let _ = record.disconnect.send(true);
+                agents_changed = true;
+                return true;
+            }
+            if !record.info.online && silence >= Duration::from_secs(7 * 24 * 60 * 60) {
+                agents_changed = true;
+                return false;
+            }
+            true
+        });
+    }
+    if agents_changed {
+        let _ = state.agent_events.send(());
+    }
+    {
+        let mut launches = state.launches.lock().await;
+        launches.retain(|_, launch| {
+            now.duration_since(launch.updated).unwrap_or_default()
+                < Duration::from_secs(24 * 60 * 60)
+        });
+    }
+    {
+        let mut updates = state.update_state.lock().await;
+        let expired = updates
+            .updates
+            .iter()
+            .filter(|(_, update)| {
+                now.duration_since(update.updated).unwrap_or_default()
+                    >= Duration::from_secs(24 * 60 * 60)
+            })
+            .map(|(request_id, update)| (request_id.clone(), update.machine_id.clone()))
+            .collect::<Vec<_>>();
+        for (request_id, machine_id) in expired {
+            updates.updates.remove(&request_id);
+            if updates.latest_by_machine.get(&machine_id) == Some(&request_id) {
+                updates.latest_by_machine.remove(&machine_id);
+                updates.latest_status_by_machine.remove(&machine_id);
+            }
+        }
+    }
+}
+
+async fn record_update_progress(
+    state: &AppState,
+    machine_id: &str,
+    progress: agent::UpdateRpcdProgress,
+) {
+    let now = SystemTime::now();
+    let mut updates = state.update_state.lock().await;
+    let expired = updates
+        .updates
+        .iter()
+        .filter(|(_, update)| {
+            now.duration_since(update.updated).unwrap_or_default()
+                >= Duration::from_secs(24 * 60 * 60)
+        })
+        .map(|(request_id, update)| (request_id.clone(), update.machine_id.clone()))
+        .collect::<Vec<_>>();
+    for (request_id, expired_machine_id) in expired {
+        updates.updates.remove(&request_id);
+        if updates.latest_by_machine.get(&expired_machine_id) == Some(&request_id) {
+            updates.latest_by_machine.remove(&expired_machine_id);
+            updates.latest_status_by_machine.remove(&expired_machine_id);
+        }
+    }
+    if progress.request_id.is_empty() {
+        updates
+            .latest_status_by_machine
+            .insert(machine_id.to_owned(), progress);
+        drop(updates);
+        let _ = state.update_events.send(());
+        return;
+    }
+    if let Some(existing) = updates.updates.get(&progress.request_id) {
+        if !existing.machine_id.eq_ignore_ascii_case(machine_id)
+            || update_is_terminal(&existing.progress)
+        {
+            return;
+        }
+    }
+    let latest_id = updates.latest_by_machine.get(machine_id).cloned();
+    let first_snapshot = updates
+        .updates
+        .get(&progress.request_id)
+        .is_none_or(|existing| existing.progress.stage.is_empty());
+    let makes_latest = first_snapshot
+        || latest_id
+            .as_deref()
+            .is_none_or(|latest| latest.eq_ignore_ascii_case(&progress.request_id));
+    let snapshot = progress.clone();
+    updates.updates.insert(
+        progress.request_id.clone(),
+        AgentUpdate {
+            machine_id: machine_id.to_owned(),
+            progress: progress.clone(),
+            updated: now,
+        },
+    );
+    if makes_latest {
+        updates
+            .latest_by_machine
+            .insert(machine_id.to_owned(), progress.request_id.clone());
+        updates
+            .latest_status_by_machine
+            .insert(machine_id.to_owned(), snapshot.clone());
+    }
+    if !progress.stage.eq_ignore_ascii_case("idle") {
+        let pending = updates.pending.get(machine_id).is_some_and(|pending| {
+            pending.ignore_request_id.as_deref() != Some(progress.request_id.as_str())
+        });
+        if pending {
+            if let Some(pending) = updates.pending.remove(machine_id) {
+                let _ = pending.sender.send(snapshot);
+            }
+        }
+    }
+    drop(updates);
+    let _ = state.update_events.send(());
+}
+
+#[tonic::async_trait]
+impl agent::agent_hub_server::AgentHub for AgentHubService {
+    type ConnectStream = AgentHubOutbound;
+
+    async fn connect(
+        &self,
+        request: Request<Streaming<agent::AgentMessage>>,
+    ) -> Result<GrpcResponse<Self::ConnectStream>, Status> {
+        let ip_address = request
+            .remote_addr()
+            .map(|address| address.ip().to_string())
+            .unwrap_or_default();
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("The first message must be AgentHello"))?;
+        let Some(agent::agent_message::Body::Hello(hello)) = first.body else {
+            return Err(Status::invalid_argument(
+                "The first message must be AgentHello",
+            ));
+        };
+        if hello.machine_id.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "AgentHello.machine_id is required",
+            ));
+        }
+        let (enrollment_group, issued_agent_token) = if self.state.authorization_enabled {
+            authorize_agent_enrollment(
+                &self.state,
+                &hello.enrollment_key,
+                &hello.machine_id,
+                &hello.agent_token,
+            )
+            .await?
+        } else if !self.state.enrollment_keys.is_empty() {
+            let supplied = hello.enrollment_key.as_bytes();
+            let accepted = self
+                .state
+                .enrollment_keys
+                .iter()
+                .any(|key| constant_time_eq(supplied, key.as_bytes()));
+            if !accepted {
+                return Err(Status::permission_denied(
+                    "The enrollment key was not accepted",
+                ));
+            }
+            (String::new(), None)
+        } else if self.state.require_agent_keys {
+            return Err(Status::permission_denied(
+                "Agent enrollment keys are not configured",
+            ));
+        } else {
+            (String::new(), None)
+        };
+
+        let id = self
+            .state
+            .agent_connection_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let (command_tx, mut command_rx) = mpsc::channel(64);
+        let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(false);
+        let original_agent_token = hello.agent_token.trim().to_owned();
+        let mut agent_token = issued_agent_token.unwrap_or_else(|| original_agent_token.clone());
+        if agent_token.is_empty() {
+            agent_token = Uuid::new_v4().simple().to_string();
+        }
+        let token_hash: [u8; 32] = sha2::Sha256::digest(agent_token.as_bytes()).into();
+        let now = SystemTime::now();
+        let now_timestamp = timestamp_from_system_time(now);
+        let info = agent::AgentInfo {
+            machine_id: hello.machine_id.clone(),
+            group: enrollment_group,
+            machine_name: hello.machine_name,
+            os_version: hello.os_version,
+            signed_in_user: hello.signed_in_user,
+            agent_version: hello.agent_version,
+            cached_app_version: hello.cached_app_version,
+            online: true,
+            last_seen: Some(now_timestamp),
+            consent_ceiling: hello.consent_ceiling,
+            lifetime: hello.lifetime,
+            boot_time: hello.boot_time,
+            metrics_schedule_revision: hello.metrics_schedule_revision,
+            alert_settings_revision: hello.alert_settings_revision,
+            utc_offset_minutes: hello.utc_offset_minutes,
+            power_source: hello.power_source,
+            os_architecture: normalize_agent_architecture(&hello.os_architecture),
+            ip_address,
+            ..Default::default()
+        };
+        {
+            let mut agents = self.state.agents.write().await;
+            if let Some(existing) = agents.get(&hello.machine_id) {
+                if existing
+                    .token_hash
+                    .is_some_and(|saved| !constant_time_eq(&saved, &token_hash))
+                {
+                    return Err(Status::permission_denied(
+                        "The agent token for this computer is invalid",
+                    ));
+                }
+                let _ = existing.disconnect.send(true);
+            }
+            agents.insert(
+                hello.machine_id.clone(),
+                AgentRecord {
+                    info,
+                    commands: command_tx.clone(),
+                    token_hash: Some(token_hash),
+                    connection_id: id,
+                    disconnect: disconnect_tx,
+                },
+            );
+        }
+        if original_agent_token != agent_token {
+            let _ = command_tx
+                .send(agent::HubCommand {
+                    body: Some(agent::hub_command::Body::AssignAgentToken(
+                        agent::AssignAgentTokenCommand { agent_token },
+                    )),
+                })
+                .await;
+        }
+        if let Some(release) = self.state.latest_release.read().await.clone() {
+            let _ = command_tx
+                .send(agent::HubCommand {
+                    body: Some(agent::hub_command::Body::ReleaseAvailable(release)),
+                })
+                .await;
+        }
+        let _ = self.state.agent_events.send(());
+
+        let (tx, rx) = mpsc::channel(32);
+        let state = self.state.clone();
+        let machine_id = hello.machine_id;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = disconnect_rx.changed() => {
+                        if changed.is_err() || *disconnect_rx.borrow() { break; }
+                    }
+                    message = inbound.message() => match message {
+                        Ok(Some(message)) => {
+                            let body = message.body;
+                            match body {
+                                Some(agent::agent_message::Body::Heartbeat(heartbeat)) => {
+                                    let mut agents = state.agents.write().await;
+                                    if let Some(record) = agents.get_mut(&machine_id).filter(|record| record.connection_id == id) {
+                                        record.info.signed_in_user = heartbeat.signed_in_user;
+                                        record.info.session_running = heartbeat.session_running;
+                                        record.info.session_id = heartbeat.session_id;
+                                        record.info.cached_app_version = heartbeat.cached_app_version;
+                                        record.info.metrics_schedule_revision = heartbeat.metrics_schedule_revision;
+                                        record.info.alert_settings_revision = heartbeat.alert_settings_revision;
+                                        record.info.utc_offset_minutes = heartbeat.utc_offset_minutes;
+                                        record.info.power_source = heartbeat.power_source;
+                                        record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                    }
+                                    drop(agents);
+                                    let _ = state.agent_events.send(());
+                                }
+                                Some(agent::agent_message::Body::Hello(_)) => {
+                                    warn!(machine_id = %machine_id, "agent sent a second AgentHello; ignored");
+                                }
+                                Some(agent::agent_message::Body::Progress(progress)) => {
+                                    let mut launches = state.launches.lock().await;
+                                    if let Some(launch) = launches.get_mut(&progress.request_id) {
+                                        if launch.machine_id.eq_ignore_ascii_case(&machine_id) {
+                                            launch.progress = progress;
+                                            launch.updated = SystemTime::now();
+                                            let _ = state.launch_events.send(());
+                                        }
+                                    }
+                                }
+                                Some(agent::agent_message::Body::Metrics(batch)) => {
+                                    let info = state.agents.read().await.get(&machine_id).map(|record| record.info.clone());
+                                    if let Some(info) = info {
+                                        let runs = batch.runs.into_iter().filter(|run| !run.run_id.trim().is_empty() && run.seq > 0).take(50).collect::<Vec<_>>();
+                                        if !runs.is_empty() {
+                                            let _ = state.metrics_events.send(agent::MetricsUpload {
+                                                machine_id: info.machine_id,
+                                                machine_name: info.machine_name,
+                                                group: info.group,
+                                                runs,
+                                            });
+                                        }
+                                    }
+                                }
+                                Some(agent::agent_message::Body::Alerts(batch)) => {
+                                    let info = state.agents.read().await.get(&machine_id).map(|record| record.info.clone());
+                                    if let Some(info) = info {
+                                        let alerts = batch.alerts.into_iter().filter(|alert| !alert.alert_id.trim().is_empty() && alert.seq > 0).take(50).collect::<Vec<_>>();
+                                        if !alerts.is_empty() {
+                                            let _ = state.alert_events.send(agent::AlertUpload {
+                                                machine_id: info.machine_id,
+                                                machine_name: info.machine_name,
+                                                group: info.group,
+                                                alerts,
+                                            });
+                                        }
+                                    }
+                                }
+                                Some(agent::agent_message::Body::UpdateRpcd(progress)) => {
+                                    record_update_progress(&state, &machine_id, progress).await;
+                                    if let Some(record) = state.agents.write().await.get_mut(&machine_id) {
+                                        if record.connection_id == id {
+                                            record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                        }
+                                    }
+                                    let _ = state.agent_events.send(());
+                                }
+                                None => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    },
+                    command = command_rx.recv() => match command {
+                        Some(command) => if tx.send(Ok(command)).await.is_err() { break; },
+                        None => break,
+                    }
+                }
+            }
+            let mut agents = state.agents.write().await;
+            if let Some(record) = agents
+                .get_mut(&machine_id)
+                .filter(|record| record.connection_id == id)
+            {
+                record.info.online = false;
+                record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                let _ = state.agent_events.send(());
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+fn timestamp_from_system_time(time: SystemTime) -> prost_types::Timestamp {
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    prost_types::Timestamp {
+        seconds: since_epoch.as_secs().min(i64::MAX as u64) as i64,
+        nanos: since_epoch.subsec_nanos() as i32,
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    let length = left.len().max(right.len());
+    for index in 0..length {
+        difference |= usize::from(*left.get(index).unwrap_or(&0) ^ *right.get(index).unwrap_or(&0));
+    }
+    difference == 0
+}
+
+fn normalize_agent_architecture(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "x64" | "arm64" | "x86" => value.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone)]
+struct EventLog(Arc<std::sync::Mutex<VecDeque<(SystemTime, Vec<String>)>>>);
+
+struct EventLogLayer(EventLog);
+
+#[derive(Default)]
+struct EventFields(Vec<String>);
+
+#[derive(Clone, Copy, Default)]
+struct ProcessMetrics {
+    working_set: i64,
+    peak_working_set: i64,
+    threads: i32,
+    handles: i32,
+    total_processor_time: f64,
+}
+
+#[cfg(windows)]
+fn process_metrics() -> ProcessMetrics {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn GetProcessHandleCount(process: *mut std::ffi::c_void, count: *mut u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut std::ffi::c_void;
+        fn Thread32First(snapshot: *mut std::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: *mut std::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut metrics = ProcessMetrics::default();
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut memory = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        let memory_size = memory.cb;
+        if GetProcessMemoryInfo(process, &mut memory, memory_size) != 0 {
+            metrics.working_set = memory.working_set_size.min(i64::MAX as usize) as i64;
+            metrics.peak_working_set = memory.peak_working_set_size.min(i64::MAX as usize) as i64;
+        }
+        let mut handles = 0u32;
+        if GetProcessHandleCount(process, &mut handles) != 0 {
+            metrics.handles = handles.min(i32::MAX as u32) as i32;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            let ticks = |time: &FileTime| ((time.high as u64) << 32) | time.low as u64;
+            metrics.total_processor_time = (ticks(&kernel) + ticks(&user)) as f64 / 10_000_000.0;
+        }
+    }
+    unsafe {
+        const TH32CS_SNAPTHREAD: u32 = 0x00000004;
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot as isize != -1 {
+            let mut entry = ThreadEntry32 {
+                size: std::mem::size_of::<ThreadEntry32>() as u32,
+                usage: 0,
+                thread_id: 0,
+                owner_process_id: 0,
+                base_priority: 0,
+                delta_priority: 0,
+                flags: 0,
+            };
+            if Thread32First(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.owner_process_id == std::process::id() {
+                        metrics.threads = metrics.threads.saturating_add(1);
+                    }
+                    if Thread32Next(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+        }
+    }
+    metrics
+}
+
+#[cfg(not(windows))]
+fn process_metrics() -> ProcessMetrics {
+    let Ok(mut system) = sysinfo::System::new_all() else {
+        return ProcessMetrics::default();
+    };
+    system.refresh_all();
+    let Some(process) = system.process(sysinfo::Pid::from_u32(std::process::id())) else {
+        return ProcessMetrics::default();
+    };
+    ProcessMetrics {
+        working_set: process.memory().min(i64::MAX as u64) as i64,
+        peak_working_set: 0,
+        threads: process
+            .tasks()
+            .map(|tasks| tasks.len() as i32)
+            .unwrap_or_default(),
+        handles: process
+            .open_files()
+            .unwrap_or_default()
+            .min(i32::MAX as usize) as i32,
+        total_processor_time: 0.0,
+    }
+}
+
+impl tracing::field::Visit for EventFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+}
+
+impl<S> Layer<S> for EventLogLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_event(&self, event: &TraceEvent<'_>, _context: Context<'_, S>) {
+        if *event.metadata().level() > tracing::Level::WARN {
+            return;
+        }
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        let mut messages = vec![format!(
+            "Category: {} [{}]",
+            event.metadata().target(),
+            event.metadata().level()
+        )];
+        messages.extend(fields.0);
+        let mut entries = self.0.0.lock().expect("event log mutex poisoned");
+        entries.push_back((SystemTime::now(), messages));
+        while entries.len() > 500 {
+            entries.pop_front();
+        }
+    }
+}
+
+struct WebViewService {
+    state: AppState,
+}
+
+#[tonic::async_trait]
+impl WebViewIpc for WebViewService {
+    type CreateWebViewStream = CreateOutbound;
+    type RequestClientFileReadStream = Outbound;
+    type PingStream = PingOutbound;
+
+    async fn create_web_view(
+        &self,
+        request: Request<CreateWebViewRequest>,
+    ) -> Result<GrpcResponse<Self::CreateWebViewStream>, Status> {
+        let request = request.into_inner();
+        let Ok(id) = Uuid::parse_str(&request.id) else {
+            return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                WebMessageResponse {
+                    response: "createFailed:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                },
+            )]))));
+        };
+        let id = id.to_string();
+        let group = request.group.clone();
+        if self.state.sessions.read().await.contains_key(&id) {
+            return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                WebMessageResponse {
+                    response: "createFailed:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                },
+            )]))));
+        }
+        if self.state.authorization_enabled {
+            let active_count = self
+                .state
+                .sessions
+                .read()
+                .await
+                .values()
+                .filter(|session| session.group.eq_ignore_ascii_case(&group))
+                .count();
+            match remote_ticket_group(&self.state, &group).await {
+                Err(()) => {
+                    return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                        WebMessageResponse {
+                            response: "createFailed:authority_unreachable".into(),
+                            url: String::new(),
+                            cookies: String::new(),
+                        },
+                    )]))));
+                }
+                Ok(None) if !self.state.allow_unregistered_groups => {
+                    return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                        WebMessageResponse {
+                            response: "createFailed:group_inactive".into(),
+                            url: String::new(),
+                            cookies: String::new(),
+                        },
+                    )]))));
+                }
+                Ok(Some(info)) if !info.active && !self.state.allow_unregistered_groups => {
+                    return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                        WebMessageResponse {
+                            response: "createFailed:group_inactive".into(),
+                            url: String::new(),
+                            cookies: String::new(),
+                        },
+                    )]))));
+                }
+                Ok(Some(info))
+                    if info.active
+                        && active_count as i64 >= i64::from(info.max_concurrent_sessions) =>
+                {
+                    return Ok(GrpcResponse::new(Box::pin(tokio_stream::iter([Ok(
+                        WebMessageResponse {
+                            response: "createFailed:session_limit_reached".into(),
+                            url: String::new(),
+                            cookies: String::new(),
+                        },
+                    )]))));
+                }
+                _ => {}
+            }
+        }
+        let (tx, rx) = mpsc::channel(32);
+        let (browser_messages, _) = tokio::sync::broadcast::channel(1024);
+        let session = Arc::new(Session {
+            id: id.clone(),
+            html_host_path: RwLock::new(request.html_host_path),
+            markup: request.markup,
+            process_name: request.process_name,
+            host_name: request.host_name,
+            group,
+            app_key: request.app_key,
+            owner_token: RwLock::new(if request.owner_key.is_empty() {
+                String::new()
+            } else {
+                Uuid::new_v4().simple().to_string()
+            }),
+            owner_key: request.owner_key,
+            enable_mirrors: request.enable_mirrors,
+            create_tx: tx.clone(),
+            browser_messages,
+            clients: Mutex::new(HashMap::new()),
+            owner_client_id: RwLock::new(String::new()),
+            primary_client_id: RwLock::new(String::new()),
+            owner_control_initialized: std::sync::atomic::AtomicBool::new(false),
+            lent_by: RwLock::new(String::new()),
+            control_change: Mutex::new(()),
+            sequence: Mutex::new((1, BTreeMap::new())),
+            in_use: std::sync::atomic::AtomicBool::new(false),
+            file_tx: RwLock::new(None),
+            pending: Mutex::new(HashMap::new()),
+            file_cache: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            total_files_read: std::sync::atomic::AtomicI32::new(0),
+            total_bytes_read: std::sync::atomic::AtomicI64::new(0),
+            ping_active: std::sync::atomic::AtomicBool::new(false),
+        });
+        {
+            let mut sessions = self.state.sessions.write().await;
+            if sessions.contains_key(&id) {
+                let _ = tx
+                    .send(Ok(WebMessageResponse {
+                        response: "createFailed:".into(),
+                        url: String::new(),
+                        cookies: String::new(),
+                    }))
+                    .await;
+                return Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))));
+            }
+            sessions.insert(id.clone(), session.clone());
+        }
+        let _ = self.state.client_events.send(());
+        tx.send(Ok(WebMessageResponse {
+            response: "created:".into(),
+            url: String::new(),
+            cookies: String::new(),
+        }))
+        .await
+        .map_err(|_| Status::cancelled("session registration was cancelled"))?;
+
+        let sessions = self.state.sessions.clone();
+        let client_events = self.state.client_events.clone();
+        let stream_id = id.clone();
+        tokio::spawn(async move {
+            tx.closed().await;
+            let mut sessions = sessions.write().await;
+            let removed = if sessions
+                .get(&stream_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                sessions.remove(&stream_id);
+                true
+            } else {
+                false
+            };
+            drop(sessions);
+            if removed {
+                let _ = client_events.send(());
+            }
+        });
+        info!(session_id = %id, "session registered");
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn request_client_file_read(
+        &self,
+        request: Request<Streaming<ClientFileReadResponse>>,
+    ) -> Result<GrpcResponse<Self::RequestClientFileReadStream>, Status> {
+        let app_key = request
+            .metadata()
+            .get("x-app-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut inbound = request.into_inner();
+        let init_message = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("Init message not received"))?;
+        let Some(FileClientResponse::Init(init)) = init_message.response else {
+            return Err(Status::invalid_argument("First message must be Init"));
+        };
+        let id = Uuid::parse_str(&init_message.client_id)
+            .map_err(|_| Status::invalid_argument("ClientId must be a GUID"))?
+            .to_string();
+        let session = self
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("Session not found"))?;
+        if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
+            return Err(Status::permission_denied("Not this session's app"));
+        }
+        *session.html_host_path.write().await = init.html_host_path;
+        let (tx, rx) = mpsc::channel(128);
+        *session.file_tx.write().await = Some(tx.clone());
+        self.state
+            .grpc_streams
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let session_reader = session.clone();
+        tokio::spawn(async move {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(response)) => process_client_response(&session_reader, response).await,
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(session_id = %session_reader.id, %error, "file stream read failed");
+                        break;
+                    }
+                }
+            }
+            *session_reader.file_tx.write().await = None;
+            session_reader.pending.lock().await.clear();
+            info!(session_id = %session_reader.id, "file stream disconnected");
+        });
+
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx).map(Ok))))
+    }
+
+    async fn send_message(
+        &self,
+        request: Request<SendMessageRequest>,
+    ) -> Result<GrpcResponse<SendMessageResponse>, Status> {
+        let app_key = request
+            .metadata()
+            .get("x-app-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let request = request.into_inner();
+        let session = self.state.sessions.read().await.get(&request.id).cloned();
+        let Some(session) = session else {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: false,
+            }));
+        };
+        if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
+            return Err(Status::permission_denied("Not this session's app"));
+        }
+        let message = StringRequest {
+            id: request.id.clone(),
+            request: request.message,
+        };
+        let success = session.browser_messages.send(message).is_ok();
+        Ok(GrpcResponse::new(SendMessageResponse {
+            id: request.id,
+            success,
+        }))
+    }
+
+    async fn shutdown(
+        &self,
+        request: Request<IdMessageRequest>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let app_key = request
+            .metadata()
+            .get("x-app-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let id = request.into_inner().id;
+        let session = self.state.sessions.read().await.get(&id).cloned();
+        if let Some(session) = session {
+            if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
+                return Err(Status::permission_denied("Not this session's app"));
+            }
+            let _ = session
+                .create_tx
+                .send(Ok(WebMessageResponse {
+                    response: "shutdown:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                }))
+                .await;
+            self.state.sessions.write().await.remove(&id);
+            let _ = self.state.client_events.send(());
+        }
+        Ok(GrpcResponse::new(()))
+    }
+
+    async fn get_ids(
+        &self,
+        _request: Request<()>,
+    ) -> Result<GrpcResponse<IdArrayResponse>, Status> {
+        let mut ids = IdArrayResponse::default();
+        ids.responses
+            .extend(self.state.sessions.read().await.keys().cloned());
+        Ok(GrpcResponse::new(ids))
+    }
+
+    async fn ping(
+        &self,
+        request: Request<Streaming<PingMessageRequest>>,
+    ) -> Result<GrpcResponse<Self::PingStream>, Status> {
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(8);
+        let sessions = self.state.sessions.clone();
+        tokio::spawn(async move {
+            let mut active_sessions = std::collections::HashSet::new();
+            while let Ok(Some(message)) = inbound.message().await {
+                if message.initialize {
+                    if let Some(session) = sessions.read().await.get(&message.id) {
+                        session
+                            .ping_active
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        active_sessions.insert(message.id.clone());
+                    }
+                }
+                let response = PingMessageResponse {
+                    id: message.id,
+                    cancelled: false,
+                };
+                if tx.send(Ok(response)).await.is_err() {
+                    break;
+                }
+            }
+            for id in active_sessions {
+                if let Some(session) = sessions.read().await.get(&id) {
+                    session
+                        .ping_active
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+struct BrowserService {
+    state: AppState,
+}
+
+#[tonic::async_trait]
+impl BrowserIpc for BrowserService {
+    type ReceiveMessageStream = BrowserOutbound;
+
+    async fn receive_message(
+        &self,
+        request: Request<ReceiveMessageRequest>,
+    ) -> Result<GrpcResponse<Self::ReceiveMessageStream>, Status> {
+        let metadata = request.metadata().clone();
+        let request = request.into_inner();
+        let session = self
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&request.id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("Session not found"))?;
+        if !browser_call_allowed(
+            &self.state,
+            &metadata,
+            &session,
+            Some(&request.owner_token),
+            None,
+            None,
+        )
+        .await
+        {
+            return Err(Status::permission_denied(
+                "Sign in to a group that may open this session.",
+            ));
+        }
+        if request.client_id.trim().is_empty() {
+            return Err(Status::invalid_argument("ClientId cannot be empty"));
+        }
+        {
+            let mut clients = session.clients.lock().await;
+            if clients
+                .get(&request.client_id)
+                .is_some_and(|c| c.key != request.client_key)
+            {
+                return Err(Status::permission_denied(
+                    "ClientId is already connected with another key",
+                ));
+            }
+            clients.insert(
+                request.client_id.clone(),
+                BrowserClient {
+                    key: request.client_key.clone(),
+                    owner: false,
+                },
+            );
+        }
+        let is_owner = request.is_owner
+            && (session.owner_key.is_empty() || {
+                let expected = session.owner_token.read().await;
+                !expected.is_empty() && request.owner_token == *expected
+            });
+        if is_owner {
+            *session.owner_client_id.write().await = request.client_id.clone();
+            if let Some(client) = session.clients.lock().await.get_mut(&request.client_id) {
+                client.owner = true;
+            }
+        }
+        let mut messages = session.browser_messages.subscribe();
+        {
+            let _control = session.control_change.lock().await;
+            let current_primary = session.primary_client_id.read().await.clone();
+            if is_owner
+                && !session
+                    .owner_control_initialized
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                if current_primary.is_empty() || current_primary == request.client_id {
+                    *session.primary_client_id.write().await = request.client_id.clone();
+                    broadcast_primary_changed(&session, &request.client_id).await;
+                } else {
+                    set_primary(&session, &request.client_id).await;
+                }
+            } else if current_primary.is_empty() {
+                // Initial control comes from the first attached stream, never from a page-supplied isPrimary bit.
+                *session.primary_client_id.write().await = request.client_id.clone();
+            }
+        }
+        broadcast_participants(&session).await;
+        let (tx, rx) = mpsc::channel(32);
+        let sessions = self.state.sessions.clone();
+        let client_events = self.state.client_events.clone();
+        let stream_id = request.id.clone();
+        let client_id = request.client_id.clone();
+        let session_for_stream = session.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    message = messages.recv() => match message {
+                        Ok(message) => {
+                            if tx.send(Ok(message)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let mut clients = session_for_stream.clients.lock().await;
+            clients.remove(&client_id);
+            drop(clients);
+            let was_primary = *session_for_stream.primary_client_id.read().await == client_id;
+            let owner = session_for_stream.owner_client_id.read().await.clone();
+            if was_primary
+                && !owner.is_empty()
+                && session_for_stream.clients.lock().await.contains_key(&owner)
+            {
+                *session_for_stream.primary_client_id.write().await = owner;
+            } else if was_primary {
+                let _ = session_for_stream
+                    .create_tx
+                    .send(Ok(WebMessageResponse {
+                        response: "shutdown:".into(),
+                        url: String::new(),
+                        cookies: String::new(),
+                    }))
+                    .await;
+                sessions.write().await.remove(&stream_id);
+                let _ = client_events.send(());
+            }
+            broadcast_participants(&session_for_stream).await;
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn send_message(
+        &self,
+        request: Request<SendSequenceMessageRequest>,
+    ) -> Result<GrpcResponse<SendMessageResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.state.sessions.read().await.get(&request.id).cloned();
+        let Some(session) = session else {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: false,
+            }));
+        };
+        let client_valid = session
+            .clients
+            .lock()
+            .await
+            .get(&request.client_id)
+            .is_some_and(|client| client.key == request.client_key);
+        if !client_valid {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: false,
+            }));
+        }
+        let primary = session.primary_client_id.read().await.clone();
+        if primary != request.client_id {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
+        }
+        let mut sequence = session.sequence.lock().await;
+        if request.sequence < sequence.0 {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
+        }
+        if request.sequence > sequence.0 {
+            sequence
+                .1
+                .entry(request.sequence)
+                .or_insert(request.clone());
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
+        }
+        let id = request.id.clone();
+        let mut next = Some(request);
+        while let Some(message) = next {
+            if session
+                .create_tx
+                .send(Ok(WebMessageResponse {
+                    response: message.message,
+                    url: message.url,
+                    cookies: message.cookies,
+                }))
+                .await
+                .is_err()
+            {
+                return Ok(GrpcResponse::new(SendMessageResponse {
+                    id,
+                    success: false,
+                }));
+            }
+            sequence.0 = sequence.0.wrapping_add(1);
+            let next_sequence = sequence.0;
+            next = sequence.1.remove(&next_sequence);
+        }
+        Ok(GrpcResponse::new(SendMessageResponse { id, success: true }))
+    }
+
+    async fn set_primary(
+        &self,
+        request: Request<SetPrimaryRequest>,
+    ) -> Result<GrpcResponse<()>, Status> {
+        let metadata = request.metadata().clone();
+        let request = request.into_inner();
+        let Some(session) = self.state.sessions.read().await.get(&request.id).cloned() else {
+            return Ok(GrpcResponse::new(()));
+        };
+        if !browser_call_allowed(
+            &self.state,
+            &metadata,
+            &session,
+            None,
+            Some(&request.client_id),
+            Some(&request.client_key),
+        )
+        .await
+        {
+            return Ok(GrpcResponse::new(()));
+        }
+        let valid = session
+            .clients
+            .lock()
+            .await
+            .get(&request.client_id)
+            .is_some_and(|client| client.key == request.client_key);
+        let owner = session.owner_client_id.read().await.clone();
+        let current = session.primary_client_id.read().await.clone();
+        let lent_by = session.lent_by.read().await.clone();
+        let allowed = valid
+            && (request.client_id == current
+                || (request.client_id == owner && request.target == owner)
+                || (request.client_id == lent_by
+                    && request.target == lent_by
+                    && current == owner
+                    && !owner.is_empty()));
+        let target_connected = session.clients.lock().await.contains_key(&request.target);
+        if allowed && target_connected && request.target != current {
+            let _control = session.control_change.lock().await;
+            let current = session.primary_client_id.read().await.clone();
+            let owner = session.owner_client_id.read().await.clone();
+            let lent_by = session.lent_by.read().await.clone();
+            let still_allowed = valid
+                && (request.client_id == current
+                    || (request.client_id == owner && request.target == owner)
+                    || (request.client_id == lent_by
+                        && request.target == lent_by
+                        && current == owner
+                        && !owner.is_empty()));
+            if still_allowed && request.target != current {
+                *session.lent_by.write().await = if request.client_id == current
+                    && request.client_id != owner
+                    && request.target == owner
+                {
+                    request.client_id.clone()
+                } else {
+                    String::new()
+                };
+                set_primary(&session, &request.target).await;
+                broadcast_participants(&session).await;
+            }
+        }
+        Ok(GrpcResponse::new(()))
+    }
+
+    async fn restart(&self, request: Request<RestartRequest>) -> Result<GrpcResponse<()>, Status> {
+        let metadata = request.metadata().clone();
+        let request = request.into_inner();
+        let Some(session) = self.state.sessions.read().await.get(&request.id).cloned() else {
+            return Ok(GrpcResponse::new(()));
+        };
+        if !browser_call_allowed(
+            &self.state,
+            &metadata,
+            &session,
+            None,
+            Some(&request.client_id),
+            Some(&request.client_key),
+        )
+        .await
+        {
+            return Ok(GrpcResponse::new(()));
+        }
+        let valid = session
+            .clients
+            .lock()
+            .await
+            .get(&request.client_id)
+            .is_some_and(|client| client.key == request.client_key);
+        let owner = session.owner_client_id.read().await.clone();
+        let primary = session.primary_client_id.read().await.clone();
+        if valid && (request.client_id == owner || request.client_id == primary) {
+            let _ = session
+                .create_tx
+                .send(Ok(WebMessageResponse {
+                    response: "refreshed:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                }))
+                .await;
+            let _ = session.browser_messages.send(StringRequest {
+                id: request.id,
+                request: "restarting:".into(),
+            });
+        }
+        Ok(GrpcResponse::new(()))
+    }
+}
+
+async fn broadcast_participants(session: &Session) {
+    let owner = session.owner_client_id.read().await.clone();
+    let primary = session.primary_client_id.read().await.clone();
+    let lent_by = session.lent_by.read().await.clone();
+    let clients = session.clients.lock().await;
+    let participants = clients
+        .iter()
+        .map(|(id, client)| {
+            let mut participant = serde_json::json!({
+                "id": id,
+                "owner": client.owner || id == &owner,
+                "primary": id == &primary,
+                "name": ""
+            });
+            if id == &lent_by && !lent_by.is_empty() && primary == owner {
+                participant["lender"] = serde_json::json!(true);
+            }
+            participant
+        })
+        .collect::<Vec<_>>();
+    let roster = format!(
+        "participants:{}",
+        serde_json::to_string(&participants).unwrap_or_else(|_| "[]".into())
+    );
+    let _ = session.browser_messages.send(StringRequest {
+        id: session.id.clone(),
+        request: roster,
+    });
+}
+
+async fn broadcast_primary_changed(session: &Session, target: &str) {
+    let _ = session.browser_messages.send(StringRequest {
+        id: session.id.clone(),
+        request: format!("primaryChanged:{target}"),
+    });
+}
+
+async fn set_primary(session: &Session, target: &str) {
+    *session.primary_client_id.write().await = target.to_owned();
+    *session.sequence.lock().await = (1, BTreeMap::new());
+    broadcast_primary_changed(session, target).await;
+}
+
+async fn process_client_response(session: &Session, response: ClientFileReadResponse) {
+    if response.client_id != session.id {
+        return;
+    }
+    let Some(kind) = response.response else {
+        return;
+    };
+    match kind {
+        FileClientResponse::Metadata(metadata) => {
+            let mut pending = session.pending.lock().await;
+            if let Some(Pending::Metadata(sender)) = pending.remove(&response.request_id) {
+                session
+                    .total_files_read
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                session
+                    .total_bytes_read
+                    .fetch_add(metadata.length, std::sync::atomic::Ordering::Relaxed);
+                let _ = sender.send(metadata);
+            }
+        }
+        FileClientResponse::FileData(FileData { file_chunk }) => {
+            let sender = {
+                let mut pending = session.pending.lock().await;
+                if file_chunk.is_empty() {
+                    match pending.remove(&response.request_id) {
+                        Some(Pending::FileData(sender)) => Some(sender),
+                        _ => None,
+                    }
+                } else {
+                    match pending.get(&response.request_id) {
+                        Some(Pending::FileData(sender)) => Some(sender.clone()),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(sender) = sender {
+                let _ = sender.send(Bytes::from(file_chunk)).await;
+            }
+        }
+        FileClientResponse::Init(_) => {}
+    }
+}
+
+struct ClientService {
+    state: AppState,
+}
+
+#[derive(Clone)]
+struct RelayCallerScope {
+    all: bool,
+    groups: Vec<String>,
+}
+
+impl RelayCallerScope {
+    fn sees(&self, group: &str) -> bool {
+        self.all
+            || self
+                .groups
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(group))
+    }
+}
+
+async fn resolve_relay_caller_scope(
+    state: &AppState,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<RelayCallerScope, Status> {
+    if !state.authorization_enabled {
+        return Ok(RelayCallerScope {
+            all: true,
+            groups: vec!["hp".into(), "test".into()],
+        });
+    }
+    let Some(ticket) = remote_ticket_from_metadata(metadata) else {
+        return Err(Status::unauthenticated("Sign in to continue."));
+    };
+    let Some(payload) = state
+        .ticket_secret
+        .as_deref()
+        .and_then(|secret| read_remote_ticket(&ticket, secret))
+    else {
+        return Err(Status::unauthenticated("Sign in to continue."));
+    };
+    if let (Some(authority), Some(secret)) = (&state.ticket_authority, &state.ticket_secret) {
+        let request = state
+            .http_client
+            .post(format!(
+                "{}/api/relay/agents/authorize",
+                authority.trim_end_matches('/')
+            ))
+            .header("X-Relay-Secret", secret)
+            .json(&TicketAuthorizeRequest {
+                enrollment_key: None,
+                ticket: Some(&ticket),
+                agent_id: None,
+                agent_token: None,
+            })
+            .send()
+            .await;
+        if let Ok(response) = request {
+            if response.status().is_success() {
+                if let Ok(access) = response.json::<TicketAuthorizeResponse>().await {
+                    if access.accepted {
+                        let unattended = access.unattended_authorized.unwrap_or_else(|| {
+                            access.role.as_deref().is_none_or(|role| {
+                                ["owner", "tech", "admin", "operator"]
+                                    .iter()
+                                    .any(|allowed| role.eq_ignore_ascii_case(allowed))
+                            })
+                        });
+                        if access.group.is_empty() && unattended {
+                            return Ok(RelayCallerScope {
+                                all: true,
+                                groups: payload.groups,
+                            });
+                        }
+                        if !access.group.is_empty() {
+                            return Ok(RelayCallerScope {
+                                all: false,
+                                groups: vec![access.group],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(RelayCallerScope {
+        all: false,
+        groups: payload.groups,
+    })
+}
+
+fn client_list(
+    sessions: &HashMap<String, Arc<Session>>,
+    scope: &RelayCallerScope,
+) -> ClientResponseList {
+    let client_responses = sessions
+        .values()
+        .filter(|session| scope.sees(&session.group))
+        .map(|session| ClientResponse {
+            id: session.id.clone(),
+            markup: session.markup.clone(),
+            url: format!("/{}", session.id),
+            state: if session.in_use.load(std::sync::atomic::Ordering::Relaxed) {
+                ClientState::Connected as i32
+            } else {
+                ClientState::ShuttingDown as i32
+            },
+            group: session.group.clone(),
+        })
+        .collect();
+    ClientResponseList { client_responses }
+}
+
+#[tonic::async_trait]
+impl ClientIpc for ClientService {
+    type GetClientsStream = ClientListOutbound;
+
+    async fn get_clients(
+        &self,
+        request: Request<UserMessageRequest>,
+    ) -> Result<GrpcResponse<Self::GetClientsStream>, Status> {
+        let mut scope = resolve_relay_caller_scope(&self.state, request.metadata()).await?;
+        if !self.state.authorization_enabled {
+            scope.all = false;
+        }
+        // NoAuthorization's MockUserService grants these two groups to every caller.
+        let mut events = self.state.client_events.subscribe();
+        let initial = {
+            let sessions = self.state.sessions.read().await;
+            client_list(&sessions, &scope)
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            if tx.send(Ok(initial)).await.is_err() {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let sessions = state.sessions.read().await;
+                            if tx.send(Ok(client_list(&sessions, &scope))).await.is_err() { break; }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn get_user_groups(
+        &self,
+        request: Request<UserRequest>,
+    ) -> Result<GrpcResponse<UserResponse>, Status> {
+        let scope = resolve_relay_caller_scope(&self.state, request.metadata()).await?;
+        Ok(GrpcResponse::new(UserResponse {
+            groups: scope.groups,
+        }))
+    }
+
+    async fn get_server_status(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<ServerResponse>, Status> {
+        let scope = resolve_relay_caller_scope(&self.state, request.metadata()).await?;
+        if !scope.all && scope.groups.is_empty() {
+            return Err(Status::permission_denied(
+                "Sign in to see the relay's status.",
+            ));
+        }
+        let sessions = self.state.sessions.read().await;
+        let mut connection_responses = Vec::new();
+        for session in sessions.values().filter(|s| scope.sees(&s.group)) {
+            let mut task_responses = vec![
+                TaskResponse {
+                    name: "Browser".into(),
+                    status: 3,
+                },
+                TaskResponse {
+                    name: "Client".into(),
+                    status: 3,
+                },
+            ];
+            if !session.clients.lock().await.is_empty() {
+                task_responses.push(TaskResponse {
+                    name: "ProcessMessages".into(),
+                    status: 3,
+                });
+            }
+            if session.file_tx.read().await.is_some() {
+                task_responses.push(TaskResponse {
+                    name: "FileReader".into(),
+                    status: 3,
+                });
+            }
+            if session
+                .ping_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                task_responses.push(TaskResponse {
+                    name: "Ping".into(),
+                    status: 3,
+                });
+            }
+            connection_responses.push(ConnectionResponse {
+                id: session.id.clone(),
+                task_responses,
+                in_use: session.in_use.load(std::sync::atomic::Ordering::Relaxed),
+                host_name: session.host_name.clone(),
+                user_name: String::new(),
+                time_connected: session.started.elapsed().as_secs_f64(),
+                total_files_read: session
+                    .total_files_read
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                total_bytes_read: session
+                    .total_bytes_read
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            });
+        }
+        let metrics = {
+            let mut cached = self
+                .state
+                .process_metrics
+                .lock()
+                .expect("process metrics mutex poisoned");
+            if cached.0.elapsed() >= Duration::from_secs(1) {
+                *cached = (Instant::now(), process_metrics());
+            }
+            cached.1
+        };
+        let process_uptime = self.state.started.elapsed().as_secs_f64();
+        Ok(GrpcResponse::new(ServerResponse {
+            connection_responses,
+            working_set: metrics.working_set,
+            peak_working_set: metrics.peak_working_set,
+            threads: metrics.threads,
+            handles: metrics.handles,
+            total_processor_time: metrics.total_processor_time,
+            up_time: process_uptime,
+            client_cache_enabled: self
+                .state
+                .client_cache
+                .load(std::sync::atomic::Ordering::Relaxed),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_logged_events(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<LoggedEventResponse>, Status> {
+        let scope = resolve_relay_caller_scope(&self.state, request.metadata()).await?;
+        if !scope.all {
+            return Err(Status::permission_denied(
+                "Only a relay operator may do this.",
+            ));
+        }
+        let entries = self
+            .state
+            .event_log
+            .lock()
+            .expect("event log mutex poisoned");
+        Ok(GrpcResponse::new(LoggedEventResponse {
+            event_responses: entries
+                .iter()
+                .rev()
+                .map(|(time, messages)| {
+                    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+                    webview::EventResponse {
+                        timestamp: Some(prost_types::Timestamp {
+                            seconds: since_epoch.as_secs() as i64,
+                            nanos: since_epoch.subsec_nanos() as i32,
+                        }),
+                        messages: messages.clone(),
+                    }
+                })
+                .collect(),
+        }))
+    }
+
+    async fn set_cache(&self, request: Request<CacheRequest>) -> Result<GrpcResponse<()>, Status> {
+        let scope = resolve_relay_caller_scope(&self.state, request.metadata()).await?;
+        if !scope.all {
+            return Err(Status::permission_denied(
+                "Only a relay operator may do this.",
+            ));
+        }
+        let request = request.into_inner();
+        if let Some(enabled) = request.enable_server_cache {
+            self.state
+                .server_cache
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(enabled) = request.enable_client_cache {
+            self.state
+                .client_cache
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(GrpcResponse::new(()))
+    }
+}
+
+struct FileWatcherService;
+
+#[tonic::async_trait]
+impl FileWatcherIpc for FileWatcherService {
+    type WatchFileStream = WatchOutbound;
+
+    async fn watch_file(
+        &self,
+        request: Request<WatchFileRequest>,
+    ) -> Result<GrpcResponse<Self::WatchFileStream>, Status> {
+        let requested = request.into_inner().file_path;
+        if requested.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "FilePath cannot be null or empty.",
+            ));
+        }
+        let path = std::fs::canonicalize(&requested).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Status::not_found(format!("File {requested} does not exist."))
+            } else {
+                Status::invalid_argument(format!("Invalid file path: {e}"))
+            }
+        })?;
+        if !path.is_file() {
+            return Err(Status::not_found(format!(
+                "File {requested} does not exist."
+            )));
+        }
+        if let Some(root) = env::var_os("REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT") {
+            let root = std::fs::canonicalize(root).map_err(|e| {
+                Status::failed_precondition(format!("Invalid file watcher root: {e}"))
+            })?;
+            if !path.starts_with(root) {
+                return Err(Status::permission_denied(
+                    "FilePath is outside the allowed root directory.",
+                ));
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
+            let mut watcher = match notify::recommended_watcher(move |event| {
+                let _ = event_tx.send(event);
+            }) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(Status::internal(format!(
+                            "Could not watch file: {error}"
+                        ))))
+                        .await;
+                    return;
+                }
+            };
+            let directory = path.parent().unwrap_or_else(|| Path::new("."));
+            if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
+                let _ = tx
+                    .send(Err(Status::internal(format!(
+                        "Could not watch file: {error}"
+                    ))))
+                    .await;
+                return;
+            }
+            if let Err(error) = stream_watched_file(&tx, &path).await {
+                let _ = tx
+                    .send(Err(Status::internal(format!(
+                        "Could not read file: {error}"
+                    ))))
+                    .await;
+                return;
+            }
+            loop {
+                let event = tokio::select! {
+                    _ = tx.closed() => break,
+                    event = event_rx.recv() => match event { Some(event) => event, None => break },
+                };
+                let Ok(event) = event else { continue };
+                if !event.paths.iter().any(|changed| changed == &path) {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if tx.is_closed() {
+                    break;
+                }
+                if let Err(error) = stream_watched_file(&tx, &path).await {
+                    let _ = tx
+                        .send(Err(Status::internal(format!(
+                            "Could not read file: {error}"
+                        ))))
+                        .await;
+                    break;
+                }
+            }
+            drop(watcher);
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+async fn stream_watched_file(
+    tx: &mpsc::Sender<Result<WatchFileResponse, Status>>,
+    path: &Path,
+) -> std::io::Result<()> {
+    let notification = WatchFileResponse {
+        response: Some(WatchResponse::Notification(FileChangedNotification {
+            run_arguments: env::var("RUN_ARGS").unwrap_or_default(),
+        })),
+    };
+    if tx.send(Ok(notification)).await.is_err() {
+        return Ok(());
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0; 32 * 1024];
+    loop {
+        use tokio::io::AsyncReadExt;
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        let chunk = WatchFileResponse {
+            response: Some(WatchResponse::Chunk(FileChunk {
+                content: buffer[..count].to_vec(),
+            })),
+        };
+        if tx.send(Ok(chunk)).await.is_err() {
+            return Ok(());
+        }
+    }
+    let end = WatchFileResponse {
+        response: Some(WatchResponse::Chunk(FileChunk {
+            content: Vec::new(),
+        })),
+    };
+    let _ = tx.send(Ok(end)).await;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let event_log = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    tracing_subscriber::registry()
+        .with(EnvFilter::new("warn,remote_webview_server=info"))
+        .with(EventLogLayer(EventLog(event_log.clone())))
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+    let http_addr = env::var("REMOTEWEBVIEW_HTTP_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:5080".into())
+        .parse::<SocketAddr>()?;
+    let grpc_addr = env::var("REMOTEWEBVIEW_GRPC_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:5081".into())
+        .parse::<SocketAddr>()?;
+    let client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let server_cache = env::var("REMOTEWEBVIEW_USE_SERVER_CACHE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let cache_timeout = env::var("CACHE_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(600);
+    let grpc_public_uri =
+        env::var("REMOTEWEBVIEW_GRPC_PUBLIC_URI").unwrap_or_else(|_| format!("http://{grpc_addr}"));
+    let process_metrics = (Instant::now(), process_metrics());
+    let enrollment_keys = env::var("AGENT_ENROLLMENT_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let require_agent_keys = env::var("ASPNETCORE_ENVIRONMENT")
+        .or_else(|_| env::var("DOTNET_ENVIRONMENT"))
+        .map(|environment| !environment.eq_ignore_ascii_case("development"))
+        .unwrap_or(true);
+    let public_base_url = env::var("PUBLIC_BASE_URL")
+        .ok()
+        .or_else(|| env::var("REMOTEWEBVIEW_HTTP_PUBLIC_URI").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| Some(format!("http://{http_addr}")));
+    let admin_key = env::var("AGENT_ADMIN_KEY")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let provider = env::var("Authorization__Provider")
+        .or_else(|_| env::var("AUTHORIZATION_PROVIDER"))
+        .unwrap_or_else(|_| "None".into());
+    let authorization_enabled = provider.eq_ignore_ascii_case("RemoteTicket")
+        || env::var("REMOTEWEBVIEW_AUTH_ENABLED")
+            .ok()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if authorization_enabled && !provider.eq_ignore_ascii_case("RemoteTicket") {
+        return Err(
+            "The Rust relay currently supports Authorization:Provider=RemoteTicket only".into(),
+        );
+    }
+    let ticket_authority = env::var("RelayTicket__AuthorityUrl")
+        .or_else(|_| env::var("RELAY_TICKET_AUTHORITY_URL"))
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty());
+    let ticket_secret = env::var("RelayTicket__SigningKey")
+        .or_else(|_| env::var("RELAY_TICKET_SECRET"))
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let ticket_login_url = env::var("RelayTicket__LoginUrl")
+        .or_else(|_| env::var("RELAY_TICKET_LOGIN_URL"))
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let allow_unregistered_groups = env::var("RelayTicket__AllowUnregisteredGroups")
+        .ok()
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if authorization_enabled {
+        let authority = ticket_authority
+            .as_deref()
+            .ok_or("RelayTicket:AuthorityUrl is required for RemoteTicket authorization")?;
+        let url = reqwest::Url::parse(authority)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("RelayTicket:AuthorityUrl must not contain user information".into());
+        }
+        let private_http = url.scheme() == "http"
+            && url.host_str().is_some_and(|host| {
+                host.parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or_else(|_| {
+                        host.eq_ignore_ascii_case("localhost")
+                            || !host.contains('.')
+                            || host.to_ascii_lowercase().ends_with(".internal")
+                    })
+            });
+        if url.scheme() != "https" && !private_http {
+            return Err("RelayTicket:AuthorityUrl must use https (http is allowed only for loopback or private-network hosts)".into());
+        }
+        if ticket_secret
+            .as_deref()
+            .is_none_or(|secret| secret.as_bytes().len() < 32)
+        {
+            return Err(
+                "RelayTicket:SigningKey (or RELAY_TICKET_SECRET) must be at least 32 bytes".into(),
+            );
+        }
+    }
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let state = AppState {
+        sessions: Arc::new(RwLock::new(HashMap::new())),
+        client_cache: Arc::new(std::sync::atomic::AtomicBool::new(client_cache)),
+        server_cache: Arc::new(std::sync::atomic::AtomicBool::new(server_cache)),
+        cache_timeout: Duration::from_secs(cache_timeout),
+        client_events: tokio::sync::broadcast::channel(256).0,
+        started: std::time::Instant::now(),
+        grpc_public_uri,
+        http_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        grpc_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        event_log,
+        process_metrics: Arc::new(std::sync::Mutex::new(process_metrics)),
+        agents: Arc::new(RwLock::new(HashMap::new())),
+        agent_events: tokio::sync::broadcast::channel(128).0,
+        agent_connection_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        enrollment_keys,
+        require_agent_keys,
+        admin_key,
+        authorization_enabled,
+        ticket_authority,
+        ticket_secret,
+        ticket_login_url,
+        allow_unregistered_groups,
+        group_cache: Arc::new(Mutex::new(HashMap::new())),
+        http_client,
+        latest_release: Arc::new(RwLock::new(None)),
+        launches: Arc::new(Mutex::new(HashMap::new())),
+        launch_events: tokio::sync::broadcast::channel(256).0,
+        public_base_url,
+        metrics_events: tokio::sync::broadcast::channel(256).0,
+        alert_events: tokio::sync::broadcast::channel(256).0,
+        update_state: Arc::new(Mutex::new(AgentUpdateState::default())),
+        update_events: tokio::sync::broadcast::channel(256).0,
+    };
+    let maintenance_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            sweep_agent_state(maintenance_state.clone()).await;
+        }
+    });
+
+    let http_app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/grpcbaseuri", get(grpc_base_uri))
+        .route("/metrics", get(metrics))
+        .route("/status/{id}", get(status))
+        .route("/wait/{id}", get(wait_for_client))
+        .route("/app/{id}", get(start_app))
+        .route("/mirror/{id}", get(mirror_page))
+        .route("/{id}/", get(root_page))
+        .route("/{id}", get(root_page))
+        .route("/{id}/{*path}", get(serve_file))
+        .route("/", get(|| async { "RemoteBlazorWebView Rust relay" }))
+        .with_state(state.clone());
+    let grpc_service = WebViewService {
+        state: state.clone(),
+    };
+    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+    let actual_http = http_listener.local_addr()?;
+    let browser_service = BrowserService {
+        state: state.clone(),
+    };
+    let client_service = ClientService {
+        state: state.clone(),
+    };
+    let agent_hub_service = AgentHubService {
+        state: state.clone(),
+    };
+    let agent_admin_service = AgentAdminService {
+        state: state.clone(),
+    };
+    let grpc_server = Server::builder()
+        .accept_http1(true)
+        .layer(tonic_web::GrpcWebLayer::new())
+        .add_service(WebViewIpcServer::new(grpc_service))
+        .add_service(BrowserIpcServer::new(browser_service))
+        .add_service(ClientIpcServer::new(client_service))
+        .add_service(FileWatcherIpcServer::new(FileWatcherService))
+        .add_service(agent::agent_hub_server::AgentHubServer::new(
+            agent_hub_service,
+        ))
+        .add_service(agent::agent_admin_server::AgentAdminServer::new(
+            agent_admin_service,
+        ))
+        .serve(grpc_addr);
+    let actual_grpc = grpc_addr;
+    info!(http = %actual_http, grpc = %actual_grpc, client_cache, server_cache, "Rust relay listening");
+    println!("{{\"http\":\"http://{actual_http}/\",\"grpc\":\"http://{actual_grpc}/\"}}");
+    tokio::select! {
+        result = axum::serve(http_listener, http_app) => result?,
+        result = grpc_server => result?,
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    Ok(())
+}
+
+async fn grpc_base_uri(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+    if !remote_ticket_is_authenticated(&state, &headers) {
+        return ticket_challenge(&state, &headers, "/grpcbaseuri");
+    }
+    Json(serde_json::json!({ "grpcBaseUri": state.grpc_public_uri })).into_response()
+}
+
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+    if !remote_ticket_is_authenticated(&state, &headers) {
+        return ticket_challenge(&state, &headers, "/metrics");
+    }
+    Json(serde_json::json!({
+        "httpRequests": state.http_requests.load(std::sync::atomic::Ordering::Relaxed),
+        "grpcStreams": state.grpc_streams.load(std::sync::atomic::Ordering::Relaxed),
+        "sessions": state.sessions.read().await.len()
+    }))
+    .into_response()
+}
+
+async fn status(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if state.authorization_enabled {
+        let parsed = Uuid::parse_str(&id).ok().map(|parsed| parsed.to_string());
+        let session = if let Some(id) = parsed.as_ref() {
+            state.sessions.read().await.get(id).cloned()
+        } else {
+            None
+        };
+        if session
+            .as_ref()
+            .is_some_and(|session| !remote_ticket_allows_session(&state, &headers, &session.group))
+            || (session.is_none() && !remote_ticket_is_authenticated(&state, &headers))
+        {
+            return ticket_challenge(&state, &headers, &format!("/status/{id}"));
+        }
+    }
+    let connected = match Uuid::parse_str(&id) {
+        Ok(id) => state.sessions.read().await.contains_key(&id.to_string()),
+        Err(_) => false,
+    };
+    Json(serde_json::json!({ "connected": connected })).into_response()
+}
+
+async fn wait_for_client(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let id = match Uuid::parse_str(&id) {
+        Ok(id) => id.to_string(),
+        Err(_) => return text_response(StatusCode::BAD_REQUEST, "Invalid session id"),
+    };
+    let session = state.sessions.read().await.get(&id).cloned();
+    let Some(session) = session else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/wait/{id}"));
+        }
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Waiting for the app to connect.",
+        );
+    };
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let owner_token = session.owner_token.read().await.clone();
+    if !owner_cookie
+        .as_deref()
+        .is_some_and(|value| value == owner_token)
+        && !remote_ticket_allows_session(&state, &headers, &session.group)
+    {
+        return session_access_denied(&state, &headers, &format!("/wait/{id}"));
+    }
+    if session.file_tx.read().await.is_some() {
+        text_response(StatusCode::OK, "ready")
+    } else {
+        text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Waiting for the app's file stream.",
+        )
+    }
+}
+
+async fn start_app(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
+    };
+    let id = id.to_string();
+    let session = state.sessions.read().await.get(&id).cloned();
+    let Some(session) = session else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/app/{id}"));
+        }
+        return text_response(StatusCode::NOT_FOUND, "Session not found.");
+    };
+    let is_owner_role = query.get("role").is_some_and(|value| value == "owner");
+    let owner_key_matches = is_owner_role
+        && query
+            .get("key")
+            .is_some_and(|key| key == &session.owner_key);
+    if !session.owner_key.is_empty() && is_owner_role && !owner_key_matches {
+        return text_response(
+            StatusCode::FORBIDDEN,
+            "This link cannot open the owner's page.",
+        );
+    }
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let token = session.owner_token.read().await.clone();
+    let owner_request = (session.owner_key.is_empty() && is_owner_role)
+        || owner_key_matches
+        || owner_cookie.as_deref().is_some_and(|value| value == token);
+    if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
+        return session_access_denied(&state, &headers, &format!("/app/{id}"));
+    }
+    if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
+        return redirect(&format!("/mirror/{id}"));
+    }
+    if session.in_use.load(std::sync::atomic::Ordering::Relaxed)
+        && !owner_request
+        && session.owner_key.is_empty()
+    {
+        return text_response(StatusCode::CONFLICT, "This session is already in use.");
+    }
+    if !session
+        .in_use
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let _ = state.client_events.send(());
+        let _ = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: "browserAttached:".into(),
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
+    }
+    let mut response = redirect(&root_redirect(&id, &query));
+    if owner_request && !session.owner_key.is_empty() {
+        let token = session.owner_token.read().await.clone();
+        let secure = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+        let suffix = if secure { "; Secure" } else { "" };
+        if let Ok(cookie) = HeaderValue::from_str(&format!(
+            "rbwv-owner-{id}={token}; Path=/; SameSite=Strict{suffix}"
+        )) {
+            response.headers_mut().insert(header::SET_COOKIE, cookie);
+        }
+    }
+    response
+}
+
+async fn root_page(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(parsed) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
+    };
+    let id = parsed.to_string();
+    let session = state.sessions.read().await.get(&id).cloned();
+    let Some(session) = session else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/{id}"));
+        }
+        return text_response(StatusCode::NOT_FOUND, "Session not found.");
+    };
+    let owner_role = query.get("role").is_some_and(|value| value == "owner");
+    let owner_key_matches = owner_role
+        && query
+            .get("key")
+            .is_some_and(|key| key == &session.owner_key);
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let token = session.owner_token.read().await.clone();
+    let owner_request = (session.owner_key.is_empty() && owner_role)
+        || owner_key_matches
+        || owner_cookie.as_deref().is_some_and(|value| value == token);
+    if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
+        return session_access_denied(&state, &headers, &format!("/{id}"));
+    }
+    if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
+        return redirect(&format!("/mirror/{id}"));
+    }
+    if !session
+        .in_use
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let _ = state.client_events.send(());
+        let _ = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: "browserAttached:".into(),
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
+    }
+    let host_path = session.html_host_path.read().await.clone();
+    serve_file_path(state, id, host_path, raw_query.unwrap_or_default(), headers).await
+}
+
+async fn mirror_page(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(parsed) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
+    };
+    let id = parsed.to_string();
+    let session = state.sessions.read().await.get(&id).cloned();
+    let Some(session) = session else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/mirror/{id}"));
+        }
+        return text_response(StatusCode::NOT_FOUND, "Session not found.");
+    };
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let owner_token = session.owner_token.read().await.clone();
+    if !owner_cookie
+        .as_deref()
+        .is_some_and(|value| value == owner_token)
+        && !remote_ticket_allows_session(&state, &headers, &session.group)
+    {
+        return session_access_denied(&state, &headers, &format!("/mirror/{id}"));
+    }
+    if !session.enable_mirrors {
+        return text_response(StatusCode::BAD_REQUEST, "Mirroring is not enabled");
+    }
+    if !session.in_use.load(std::sync::atomic::Ordering::Acquire)
+        || session.file_tx.read().await.is_none()
+    {
+        let mut response = text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!(
+                "{} on {} is waiting for its app page.",
+                session.process_name, session.host_name
+            ),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    let _ = session
+        .create_tx
+        .send(Ok(WebMessageResponse {
+            response: "browserAttached:".into(),
+            url: String::new(),
+            cookies: String::new(),
+        }))
+        .await;
+    let host_path = session.html_host_path.read().await.clone();
+    serve_file_path(state, id, host_path, raw_query.unwrap_or_default(), headers).await
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookies.split(';').find_map(|pair| {
+        let (key, value) = pair.trim().split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
+}
+
+fn root_redirect(id: &str, query: &HashMap<String, String>) -> String {
+    let keep = ["role", "control"]
+        .into_iter()
+        .filter_map(|key| query.get(key).map(|value| format!("{key}={value}")))
+        .collect::<Vec<_>>();
+    if keep.is_empty() {
+        format!("/{id}")
+    } else {
+        format!("/{id}?{}", keep.join("&"))
+    }
+}
+
+fn redirect(location: &str) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Unable to redirect"))
+}
+
+async fn serve_file(
+    State(state): State<AppState>,
+    AxumPath((id, path)): AxumPath<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+) -> Response<Body> {
+    serve_file_path(state, id, path, raw_query.unwrap_or_default(), headers).await
+}
+
+async fn serve_file_path(
+    state: AppState,
+    id: String,
+    raw_path: String,
+    raw_query: String,
+    headers: HeaderMap,
+) -> Response<Body> {
+    state
+        .http_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid request path. Expected format: /clientId/subPath",
+        );
+    };
+    let id = id.to_string();
+    let Some(session) = state.sessions.read().await.get(&id).cloned() else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/{id}/{raw_path}"));
+        }
+        return text_response(StatusCode::NOT_FOUND, "Session not found.");
+    };
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let owner_token = session.owner_token.read().await.clone();
+    if !owner_cookie
+        .as_deref()
+        .is_some_and(|value| value == owner_token)
+        && !remote_ticket_allows_session(&state, &headers, &session.group)
+    {
+        return session_access_denied(&state, &headers, &format!("/{id}/{raw_path}"));
+    }
+    let mut path = normalize_path(&raw_path);
+    if path.is_empty() {
+        path = "index.html".into();
+    }
+    let host_path = normalize_path(&session.html_host_path.read().await);
+    let rewrite_host_page = path.eq_ignore_ascii_case(&host_path);
+    let Some(file_tx) = session.file_tx.read().await.clone() else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Desktop client file stream is not connected.",
+        );
+    };
+    let request_id = Uuid::new_v4().to_string();
+    let content_type = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+    let request_uri = format!(
+        "/{}{}",
+        path.trim_start_matches('/'),
+        if raw_query.is_empty() {
+            String::new()
+        } else {
+            format!("?{raw_query}")
+        }
+    );
+    let (metadata_tx, metadata_rx) = oneshot::channel();
+    session
+        .pending
+        .lock()
+        .await
+        .insert(request_id.clone(), Pending::Metadata(metadata_tx));
+    if file_tx
+        .send(ServerFileReadRequest {
+            client_id: id.clone(),
+            request_id: request_id.clone(),
+            path: path.clone(),
+            request_type: 0,
+            request_uri,
+            content_type: content_type.clone(),
+        })
+        .await
+        .is_err()
+    {
+        session.pending.lock().await.remove(&request_id);
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Desktop client file stream is not connected.",
+        );
+    }
+    let metadata = match tokio::time::timeout(Duration::from_secs(60), metadata_rx).await {
+        Ok(Ok(metadata)) => metadata,
+        _ => {
+            session.pending.lock().await.remove(&request_id);
+            return text_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Error retrieving file metadata from client.",
+            );
+        }
+    };
+    if metadata.status_code != StatusCode::OK.as_u16() as i32 {
+        let code = StatusCode::from_u16(metadata.status_code as u16)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut response = text_response(code, &format!("There is no content at {path}"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, max-age=0, must-revalidate, no-store"),
+        );
+        return response;
+    }
+    let use_client_cache = state
+        .client_cache
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, &content_type);
+    if let Some(cache_control) = normalize_cache_control(&metadata.cache_control) {
+        builder = builder.header(header::CACHE_CONTROL, cache_control);
+    } else if use_client_cache {
+        builder = builder.header(header::CACHE_CONTROL, "public,max-age=3600");
+    }
+    if use_client_cache {
+        builder = builder.header(header::ETAG, metadata.e_tag.as_str());
+        if (-62_135_596_800..=253_402_300_799).contains(&metadata.last_modified) {
+            let seconds = metadata.last_modified.unsigned_abs();
+            let date = if metadata.last_modified < 0 {
+                std::time::UNIX_EPOCH.checked_sub(Duration::from_secs(seconds))
+            } else {
+                std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+            };
+            if let Some(date) = date {
+                builder = builder.header(header::LAST_MODIFIED, httpdate::fmt_http_date(date));
+            }
+        }
+    }
+    if use_client_cache
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| etag_matches(value, &metadata.e_tag))
+    {
+        return builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    let use_server_cache = state
+        .server_cache
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if use_server_cache {
+        let cached = {
+            let mut cache = session.file_cache.lock().await;
+            let now = tokio::time::Instant::now();
+            cache.retain(|_, entry| entry.expires_at > now);
+            cache
+                .get(&path)
+                .filter(|entry| entry.etag == metadata.e_tag)
+                .map(|entry| entry.bytes.clone())
+        };
+        if let Some(bytes) = cached {
+            return response_from_file_bytes(
+                builder,
+                bytes,
+                rewrite_host_page,
+                &id,
+                &state.grpc_public_uri,
+            );
+        }
+    }
+
+    let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
+    session
+        .pending
+        .lock()
+        .await
+        .insert(request_id.clone(), Pending::FileData(chunk_tx));
+    if file_tx
+        .send(ServerFileReadRequest {
+            client_id: id.clone(),
+            request_id: request_id.clone(),
+            path: path.clone(),
+            request_type: 1,
+            request_uri: String::new(),
+            content_type: String::new(),
+        })
+        .await
+        .is_err()
+    {
+        session.pending.lock().await.remove(&request_id);
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Desktop client file stream is not connected.",
+        );
+    }
+    if rewrite_host_page || use_server_cache {
+        let mut bytes = Vec::with_capacity(metadata.length.max(0) as usize);
+        let mut completed = false;
+        while let Some(chunk) = chunk_rx.recv().await {
+            if chunk.is_empty() {
+                completed = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !completed {
+            session.pending.lock().await.remove(&request_id);
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Desktop client ended the file transfer before completion.",
+            );
+        }
+        if use_server_cache {
+            session.file_cache.lock().await.insert(
+                path.clone(),
+                CachedFile {
+                    etag: metadata.e_tag,
+                    bytes: Bytes::from(bytes.clone()),
+                    expires_at: tokio::time::Instant::now() + state.cache_timeout,
+                },
+            );
+        }
+        return response_from_file_bytes(
+            builder,
+            Bytes::from(bytes),
+            rewrite_host_page,
+            &id,
+            &state.grpc_public_uri,
+        );
+    }
+    let (body_tx, body_rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(8);
+    tokio::spawn(async move {
+        while let Some(chunk) = chunk_rx.recv().await {
+            if chunk.is_empty() {
+                break;
+            }
+            if body_tx.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+        }
+    });
+    builder
+        .header(header::CONTENT_LENGTH, metadata.length)
+        .body(Body::from_stream(ReceiverStream::new(body_rx)))
+        .unwrap_or_else(|_| {
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to build file response",
+            )
+        })
+}
+
+fn normalize_cache_control(value: &str) -> Option<HeaderValue> {
+    const DEFAULT: &str = "no-cache, max-age=0, must-revalidate, no-store";
+    if value.is_empty() {
+        return None;
+    }
+    let normalized =
+        if value.trim().is_empty() || value.contains(['\r', '\n']) || value.len() > 1024 {
+            DEFAULT
+        } else {
+            value
+        };
+    Some(HeaderValue::from_str(normalized).unwrap_or_else(|_| HeaderValue::from_static(DEFAULT)))
+}
+
+fn response_from_file_bytes(
+    mut builder: http::response::Builder,
+    bytes: Bytes,
+    rewrite_host_page: bool,
+    id: &str,
+    grpc_uri: &str,
+) -> Response<Body> {
+    if rewrite_host_page {
+        let html = String::from_utf8_lossy(&bytes);
+        let rewritten = rewrite_host_html(&html, id, grpc_uri);
+        builder = builder
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_LENGTH, rewritten.len());
+        builder.body(Body::from(rewritten)).unwrap_or_else(|_| {
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to build host page response",
+            )
+        })
+    } else {
+        builder
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| {
+                text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to build file response",
+                )
+            })
+    }
+}
+
+fn rewrite_host_html(html: &str, id: &str, grpc_uri: &str) -> String {
+    static BASE_TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let base = BASE_TAG.get_or_init(|| {
+        regex::Regex::new(r#"(?i)<base([^>]*href\s*=\s*)(["'])[^"']*["']"#).expect("base tag regex")
+    });
+    let mut rewritten = base
+        .replace(html, |captures: &regex::Captures<'_>| {
+            format!(
+                "<base{}{}{}/{}{}",
+                &captures[1], &captures[2], id, "", &captures[2]
+            )
+        })
+        .into_owned();
+    let script = format!(
+        "<script>window.RemoteBlazor=window.RemoteBlazor||{{}};window.RemoteBlazor.grpcHost={};</script>",
+        serde_json::to_string(grpc_uri).unwrap_or_else(|_| "\"\"".into())
+    );
+    let lower = rewritten.to_ascii_lowercase();
+    if let Some(index) = lower.find("</head>") {
+        rewritten.insert_str(index, &script);
+    } else {
+        rewritten.insert_str(0, &script);
+    }
+    rewritten
+}
+
+fn normalize_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut path = path.trim_matches('/').to_string();
+    while path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("wwwroot/"))
+    {
+        path = path[8..].to_string();
+    }
+    if path.eq_ignore_ascii_case("wwwroot") {
+        String::new()
+    } else {
+        path
+    }
+}
+
+fn etag_matches(header: &HeaderValue, etag: &str) -> bool {
+    let Some(value) = header.to_str().ok() else {
+        return false;
+    };
+    fn normalize(s: &str) -> &str {
+        let trimmed = s.trim();
+        let unweak = trimmed
+            .strip_prefix("W/")
+            .or_else(|| trimmed.strip_prefix("w/"))
+            .unwrap_or(trimmed);
+        unweak.trim().trim_matches('"')
+    }
+    let candidate = normalize(etag);
+    !candidate.is_empty()
+        && value
+            .split(',')
+            .any(|part| part.trim() == "*" || normalize(part) == candidate)
+}
+
+fn text_response(status: StatusCode, text: &str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(text.to_owned()))
+        .unwrap()
+}

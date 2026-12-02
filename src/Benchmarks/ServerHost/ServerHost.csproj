@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Configurations>Debug;Release;NoAuthorization</Configurations>
+    <PublishAot Condition="'$(Configuration)' == 'NoAuthorization'">true</PublishAot>
+    <PublishTrimmed Condition="'$(Configuration)' == 'NoAuthorization'">true</PublishTrimmed>
+    <SelfContained Condition="'$(Configuration)' == 'NoAuthorization'">true</SelfContained>
+    <Platforms>AnyCPU</Platforms>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../RemoteWebViewService.Lib/RemoteWebViewService.Lib.csproj" />
+  </ItemGroup>
+</Project>

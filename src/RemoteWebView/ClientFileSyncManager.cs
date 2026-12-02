@@ -20,6 +20,7 @@ namespace PeakSWC.RemoteWebView
         private readonly string _htmlHostPath;
         private readonly AsyncDuplexStreamingCall<ClientFileReadResponse, ServerFileReadRequest> _call;
         private readonly IClientStreamWriter<ClientFileReadResponse> _requestStream;
+        private readonly SemaphoreSlim _requestWriteLock = new(1, 1);
         private readonly IFileProvider _fileProvider;
         private readonly Action<Exception> _errorCallback;
        
@@ -132,7 +133,7 @@ namespace PeakSWC.RemoteWebView
                 Path = subPath,
                 Metadata = metadata
             };
-            await _requestStream.WriteAsync(response).ConfigureAwait(false);
+            await WriteRequestAsync(response).ConfigureAwait(false);
           
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -179,7 +180,7 @@ namespace PeakSWC.RemoteWebView
                             FileChunk = ByteString.CopyFrom(buffer, 0, bytesRead),
                         }
                     };
-                    await _requestStream.WriteAsync(response).ConfigureAwait(false);
+                    await WriteRequestAsync(response).ConfigureAwait(false);
                 }
 
                 await SendCompletionResponse(requestId, subPath);
@@ -234,7 +235,7 @@ namespace PeakSWC.RemoteWebView
                     FileChunk = ByteString.Empty,
                 }
             };
-            await _requestStream.WriteAsync(completionResponse).ConfigureAwait(false);
+            await WriteRequestAsync(completionResponse).ConfigureAwait(false);
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -251,7 +252,7 @@ namespace PeakSWC.RemoteWebView
                 Path = string.Empty,
                 Init = new Init { HtmlHostPath = htmlHostPath }
             };
-            await _requestStream.WriteAsync(initResponse).ConfigureAwait(false);
+            await WriteRequestAsync(initResponse).ConfigureAwait(false);
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -329,6 +330,7 @@ namespace PeakSWC.RemoteWebView
         /// </summary>
         public async Task CloseAsync()
         {
+            await _requestWriteLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (_requestStream != null)
@@ -336,11 +338,25 @@ namespace PeakSWC.RemoteWebView
             }
             finally
             {
+                _requestWriteLock.Release();
                 _call?.Dispose();
             }
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("Closed request stream.");
+            }
+        }
+
+        private async Task WriteRequestAsync(ClientFileReadResponse response)
+        {
+            await _requestWriteLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await _requestStream.WriteAsync(response).ConfigureAwait(false);
+            }
+            finally
+            {
+                _requestWriteLock.Release();
             }
         }
     }
