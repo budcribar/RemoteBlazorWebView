@@ -10,7 +10,10 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path as AxumPath, Query, RawQuery, State},
+    extract::{
+        Path as AxumPath, Query, RawQuery, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -78,6 +81,8 @@ struct Session {
     group: String,
     app_key: String,
     owner_key: String,
+    voice: Option<Arc<VoiceRoom>>,
+    owner_holds_app: std::sync::atomic::AtomicBool,
     owner_token: RwLock<String>,
     enable_mirrors: bool,
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
@@ -97,6 +102,170 @@ struct Session {
     total_files_read: std::sync::atomic::AtomicI32,
     total_bytes_read: std::sync::atomic::AtomicI64,
     ping_active: std::sync::atomic::AtomicBool,
+}
+
+struct VoicePeer {
+    tx: mpsc::Sender<String>,
+}
+#[derive(Default)]
+struct VoiceState {
+    host: Option<VoicePeer>,
+    controller: Option<VoicePeer>,
+    controller_connected: bool,
+    mirror_granted: bool,
+    page_granted: bool,
+    page_claimed: bool,
+    call_id: String,
+    call_state: u8,
+}
+struct VoiceRoom {
+    host_key: String,
+    controller_key: String,
+    page_key: String,
+    state: std::sync::Mutex<VoiceState>,
+}
+impl VoiceRoom {
+    fn controller_script(id: &str, key: &str) -> String {
+        format!(
+            "<script defer src=\"/voice/client.js\" data-session=\"{id}\" data-key=\"{key}\"></script>"
+        )
+    }
+    fn create(key: &str) -> Option<Arc<Self>> {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            host_key: key.to_owned(),
+            controller_key: Uuid::new_v4().simple().to_string()
+                + &Uuid::new_v4().simple().to_string(),
+            page_key: Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string(),
+            state: std::sync::Mutex::new(VoiceState::default()),
+        }))
+    }
+    fn join(&self, key: &str, tx: mpsc::Sender<String>) -> Option<bool> {
+        let mut s = self.state.lock().ok()?;
+        let host = s.host.is_none() && key == self.host_key;
+        if host {
+            s.host = Some(VoicePeer { tx });
+            return Some(true);
+        }
+        if key == self.controller_key
+            && (if s.mirror_granted {
+                s.controller.is_none()
+            } else {
+                !s.controller_connected
+            })
+        {
+            s.controller_connected = true;
+            s.controller = Some(VoicePeer { tx });
+            return Some(false);
+        }
+        None
+    }
+    fn take_page_key(&self, cookie: Option<&str>) -> Option<String> {
+        let mut s = self.state.lock().ok()?;
+        if let Some(key) = cookie {
+            if key == self.page_key && !s.page_claimed {
+                s.page_claimed = true;
+                return Some(self.controller_key.clone());
+            }
+            return None;
+        }
+        if s.page_granted {
+            return None;
+        }
+        s.page_granted = true;
+        Some(self.page_key.clone())
+    }
+    fn take_mirror_key(&self) -> Option<String> {
+        let mut s = self.state.lock().ok()?;
+        if (s.page_granted || s.page_claimed) && !s.mirror_granted {
+            return None;
+        }
+        if s.controller.is_some() {
+            return None;
+        }
+        s.page_granted = true;
+        s.page_claimed = true;
+        s.mirror_granted = true;
+        Some(self.controller_key.clone())
+    }
+    fn forward(&self, host: bool, message: &str, sender: &mpsc::Sender<String>) -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(message) else {
+            return false;
+        };
+        let (Some(ty), Some(id)) = (
+            v.get("type").and_then(|x| x.as_str()),
+            v.get("callId").and_then(|x| x.as_str()),
+        ) else {
+            return false;
+        };
+        if Uuid::parse_str(id).map_or(true, |value| value.is_nil()) {
+            return false;
+        }
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        let target = if host {
+            s.controller.as_ref()
+        } else {
+            s.host.as_ref()
+        }
+        .map(|peer| peer.tx.clone());
+        let Some(target) = target else {
+            if let Ok(value) =
+                serde_json::to_string(&serde_json::json!({"type":"unavailable","callId":id}))
+            {
+                let _ = sender.try_send(value);
+            }
+            return true;
+        };
+        let valid = match ty {
+            "invite" if !host && s.call_state == 0 => {
+                s.call_id = id.to_owned();
+                s.call_state = 1;
+                true
+            }
+            "accept" if host && s.call_state == 1 && s.call_id == id => {
+                s.call_state = 2;
+                true
+            }
+            "offer" if !host && s.call_state == 2 && s.call_id == id => true,
+            "answer" if host && s.call_state == 2 && s.call_id == id => true,
+            "ice" if s.call_state == 2 && s.call_id == id => true,
+            "end" if s.call_state != 0 && s.call_id == id => {
+                s.call_state = 0;
+                true
+            }
+            _ => false,
+        };
+        if valid {
+            let _ = target.try_send(message.to_owned());
+        }
+        true
+    }
+    fn leave(&self, host: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            let other = if host {
+                s.controller.as_ref()
+            } else {
+                s.host.as_ref()
+            };
+            if s.call_state != 0 {
+                if let Some(peer) = other {
+                    let _ = peer
+                        .tx
+                        .try_send(serde_json::json!({"type":"end","callId":s.call_id}).to_string());
+                }
+            }
+            if host {
+                s.host = None;
+            } else {
+                s.controller = None;
+            }
+            s.call_state = 0;
+        }
+    }
 }
 
 struct CachedFile {
@@ -2306,6 +2475,8 @@ impl WebViewIpc for WebViewService {
                 Uuid::new_v4().simple().to_string()
             }),
             owner_key: request.owner_key,
+            voice: VoiceRoom::create(&request.voice_host_key),
+            owner_holds_app: std::sync::atomic::AtomicBool::new(false),
             enable_mirrors: request.enable_mirrors,
             create_tx: tx.clone(),
             browser_messages,
@@ -3545,7 +3716,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let http_app = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(|| async { "OK" }))
+        .route("/favicon.ico", get(favicon))
+        .route("/voice/client.js", get(voice_script))
+        .route("/voice/{id}/host", get(voice_host_page))
+        .route("/voice/{id}/signal", get(voice_signal))
+        .route("/stats", get(stats_page))
+        .route("/stats/reset", get(stats_reset))
         .route("/grpcbaseuri", get(grpc_base_uri))
         .route("/metrics", get(metrics))
         .route("/status/{id}", get(status))
@@ -3555,7 +3732,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/{id}/", get(root_page))
         .route("/{id}", get(root_page))
         .route("/{id}/{*path}", get(serve_file))
-        .route("/", get(|| async { "RemoteBlazorWebView Rust relay" }))
+        .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
         .with_state(state.clone());
     let grpc_service = WebViewService {
         state: state.clone(),
@@ -3604,6 +3781,179 @@ async fn grpc_base_uri(State(state): State<AppState>, headers: HeaderMap) -> Res
         return ticket_challenge(&state, &headers, "/grpcbaseuri");
     }
     Json(serde_json::json!({ "grpcBaseUri": state.grpc_public_uri })).into_response()
+}
+
+async fn favicon() -> Response<Body> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "image/x-icon")
+        .header(header::CACHE_CONTROL, "public,max-age=604800")
+        .body(Body::from(
+            include_bytes!("../../../icons/favicon.ico").as_slice(),
+        ))
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Favicon unavailable"))
+}
+
+async fn voice_script() -> Response<Body> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .body(Body::from(include_str!(
+            "../../../src/RemoteWebViewService.Lib/VoiceClient.js"
+        )))
+        .unwrap_or_else(|_| {
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Voice script unavailable",
+            )
+        })
+}
+
+async fn voice_host_page(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response<Body> {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    };
+    let id = id.to_string();
+    let sessions = state.sessions.read().await;
+    if sessions.get(&id).is_none_or(|s| s.voice.is_none()) {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    Response::builder().header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("content-security-policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        .header("permissions-policy", "microphone=(self), camera=()")
+        .body(Body::from(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Remote voice call</title><script defer src=\"/voice/client.js\" data-session=\"{id}\" data-host=\"true\"></script><body></body></html>")))
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Unable to create voice page"))
+}
+
+async fn voice_signal(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response<Body> {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    };
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .is_none_or(|o| !o.eq_ignore_ascii_case(&format!("https://{host}")))
+    {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    let session = state.sessions.read().await.get(&id.to_string()).cloned();
+    let Some(session) = session.filter(|s| s.voice.is_some()) else {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    };
+    ws.max_message_size(16 * 1024)
+        .on_upgrade(move |socket| async move { voice_socket(socket, session).await })
+        .into_response()
+}
+
+async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
+    let Some(room) = session.voice.as_ref() else {
+        return;
+    };
+    let handshake = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let Some(Ok(Message::Text(key))) = handshake.ok().flatten() else {
+        return;
+    };
+    let (tx, mut rx) = mpsc::channel::<String>(64);
+    let Some(is_host) = room.join(&key, tx.clone()) else {
+        return;
+    };
+    let stun = env::var("Voice__StunUrl")
+        .or_else(|_| env::var("VOICE_STUN_URL"))
+        .unwrap_or_default();
+    let turn = env::var("Voice__TurnUrl")
+        .or_else(|_| env::var("VOICE_TURN_URL"))
+        .unwrap_or_default();
+    let secret = env::var("Voice__TurnSecret")
+        .or_else(|_| env::var("VOICE_TURN_SECRET"))
+        .unwrap_or_default();
+    let mut servers = Vec::<serde_json::Value>::new();
+    if !stun.is_empty() {
+        servers.push(serde_json::json!({"urls":stun}));
+    }
+    if !turn.is_empty() && !secret.is_empty() {
+        use hmac::{Hmac, Mac};
+        let username = format!(
+            "{}:{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + 7200,
+            Uuid::new_v4().simple()
+        );
+        let credential = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes())
+            .ok()
+            .map(|mut m| {
+                m.update(username.as_bytes());
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    m.finalize().into_bytes(),
+                )
+            })
+            .unwrap_or_default();
+        servers.push(serde_json::json!({"urls":turn,"username":username,"credential":credential}));
+    }
+    let ready = serde_json::json!({"type":"ready","iceServers":servers}).to_string();
+    if socket.send(Message::Text(ready.into())).await.is_err() {
+        room.leave(is_host);
+        return;
+    }
+    loop {
+        tokio::select! {
+            message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) if text.len() <= 16*1024 => if !room.forward(is_host, &text, &tx) { break; },
+                _ => break,
+            },
+            outbound = rx.recv() => match outbound {
+                Some(text) => if socket.send(Message::Text(text.into())).await.is_err() { break; },
+                None => break,
+            }
+        }
+    }
+    room.leave(is_host);
+}
+
+async fn stats_page(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+    if !remote_ticket_is_authenticated(&state, &headers) {
+        return ticket_challenge(&state, &headers, "/stats");
+    }
+    let body = format!(
+        "<!doctype html><title>Server statistics</title><h1>Server statistics</h1><p>HTTP requests: {}</p><p>gRPC streams: {}</p><p>Active sessions: {}</p>",
+        state
+            .http_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        state
+            .grpc_streams
+            .load(std::sync::atomic::Ordering::Relaxed),
+        state.sessions.read().await.len()
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn stats_reset(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+    if !remote_ticket_is_authenticated(&state, &headers) {
+        return ticket_challenge(&state, &headers, "/stats/reset");
+    }
+    state
+        .http_requests
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    state
+        .grpc_streams
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
@@ -3716,8 +4066,24 @@ async fn start_app(
     let owner_request = (session.owner_key.is_empty() && is_owner_role)
         || owner_key_matches
         || owner_cookie.as_deref().is_some_and(|value| value == token);
+    if owner_request {
+        session
+            .owner_holds_app
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
         return session_access_denied(&state, &headers, &format!("/app/{id}"));
+    }
+    let mut page_cookie = None;
+    if owner_request {
+        if let Some(voice) = &session.voice {
+            let name = format!("rwv-voice-{id}");
+            if let Some(page_key) = voice.take_page_key(None) {
+                page_cookie = Some(format!(
+                    "{name}={page_key}; Path=/{id}; HttpOnly; Secure; SameSite=Lax; Max-Age=60"
+                ));
+            }
+        }
     }
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
@@ -3754,6 +4120,11 @@ async fn start_app(
             "rbwv-owner-{id}={token}; Path=/; SameSite=Strict{suffix}"
         )) {
             response.headers_mut().insert(header::SET_COOKIE, cookie);
+        }
+    }
+    if let Some(cookie) = page_cookie {
+        if let Ok(cookie) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
     response
@@ -3793,6 +4164,12 @@ async fn root_page(
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
     }
+    let voice_cookie_name = format!("rwv-voice-{id}");
+    let voice_cookie = cookie_value(&headers, &voice_cookie_name);
+    let controller_key = session
+        .voice
+        .as_ref()
+        .and_then(|voice| voice.take_page_key(voice_cookie.as_deref()));
     if !session
         .in_use
         .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -3808,7 +4185,15 @@ async fn root_page(
             .await;
     }
     let host_path = session.html_host_path.read().await.clone();
-    serve_file_path(state, id, host_path, raw_query.unwrap_or_default(), headers).await
+    serve_file_path(
+        state,
+        id,
+        host_path,
+        raw_query.unwrap_or_default(),
+        headers,
+        controller_key,
+    )
+    .await
 }
 
 async fn mirror_page(
@@ -3867,7 +4252,26 @@ async fn mirror_page(
         }))
         .await;
     let host_path = session.html_host_path.read().await.clone();
-    serve_file_path(state, id, host_path, raw_query.unwrap_or_default(), headers).await
+    let voice_key = if session
+        .owner_holds_app
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        session
+            .voice
+            .as_ref()
+            .and_then(|voice| voice.take_mirror_key())
+    } else {
+        None
+    };
+    serve_file_path(
+        state,
+        id,
+        host_path,
+        raw_query.unwrap_or_default(),
+        headers,
+        voice_key,
+    )
+    .await
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -3879,7 +4283,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn root_redirect(id: &str, query: &HashMap<String, String>) -> String {
-    let keep = ["role", "control"]
+    let keep = ["role", "control", "key"]
         .into_iter()
         .filter_map(|key| query.get(key).map(|value| format!("{key}={value}")))
         .collect::<Vec<_>>();
@@ -3904,7 +4308,15 @@ async fn serve_file(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve_file_path(state, id, path, raw_query.unwrap_or_default(), headers).await
+    serve_file_path(
+        state,
+        id,
+        path,
+        raw_query.unwrap_or_default(),
+        headers,
+        None,
+    )
+    .await
 }
 
 async fn serve_file_path(
@@ -3913,6 +4325,7 @@ async fn serve_file_path(
     raw_path: String,
     raw_query: String,
     headers: HeaderMap,
+    voice_controller_key: Option<String>,
 ) -> Response<Body> {
     state
         .http_requests
@@ -4064,6 +4477,7 @@ async fn serve_file_path(
                 rewrite_host_page,
                 &id,
                 &state.grpc_public_uri,
+                voice_controller_key.as_deref(),
             );
         }
     }
@@ -4125,6 +4539,7 @@ async fn serve_file_path(
             rewrite_host_page,
             &id,
             &state.grpc_public_uri,
+            voice_controller_key.as_deref(),
         );
     }
     let (body_tx, body_rx) =
@@ -4170,10 +4585,14 @@ fn response_from_file_bytes(
     rewrite_host_page: bool,
     id: &str,
     grpc_uri: &str,
+    voice_controller_key: Option<&str>,
 ) -> Response<Body> {
     if rewrite_host_page {
         let html = String::from_utf8_lossy(&bytes);
-        let rewritten = rewrite_host_html(&html, id, grpc_uri);
+        let mut rewritten = rewrite_host_html(&html, id, grpc_uri);
+        if let Some(key) = voice_controller_key {
+            rewritten.push_str(&VoiceRoom::controller_script(id, key));
+        }
         builder = builder
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
             .header(header::CONTENT_LENGTH, rewritten.len());
