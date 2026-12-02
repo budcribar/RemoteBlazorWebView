@@ -344,6 +344,96 @@ namespace PeakSWC.RemoteWebView.Agents
             }
         }
 
+        public override async Task<UninstallRpcdProgress> UninstallRpcd(UninstallRpcdAdminRequest request, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            var (adminKeyConfigured, adminKeyValid) = MutationAuthority(access, context);
+            var outcome = await registry.UninstallRpcdAsync(
+                request.MachineId,
+                request.RemoveApp,
+                request.RemoveAgent,
+                request.RemoveSavedState,
+                request.Approved,
+                request.ApprovedBy,
+                adminKeyConfigured,
+                adminKeyValid,
+                access.GroupScope,
+                context.CancellationToken).ConfigureAwait(false);
+
+            if (outcome.Denied)
+            {
+                AgentEvents.Warn(logger, $"RPCD uninstall on {request.MachineId} refused: missing or wrong {AgentOptions.AdminKeyHeader}");
+                throw new RpcException(new Status(StatusCode.PermissionDenied, outcome.Error ?? ConsentPolicy.AdminKeyRequired));
+            }
+
+            string who = string.IsNullOrEmpty(outcome.MachineName) ? request.MachineId : $"{outcome.MachineName} ({request.MachineId})";
+            if (outcome.NotFound)
+                throw new RpcException(new Status(StatusCode.NotFound, outcome.Error ?? AgentRegistry.UnknownAgentError));
+            if (outcome.Offline)
+                throw new RpcException(new Status(StatusCode.FailedPrecondition, outcome.Error ?? AgentRegistry.OfflineError));
+            if (outcome.TooOld)
+            {
+                AgentEvents.Warn(logger, $"RPCD uninstall on {who} refused: {AgentRegistry.TooOldForUninstallError}");
+                throw new RpcException(new Status(StatusCode.FailedPrecondition, outcome.Error ?? AgentRegistry.TooOldForUninstallError));
+            }
+
+            var progress = outcome.Progress ?? throw new RpcException(new Status(StatusCode.Internal, "The uninstall did not return a status"));
+            AgentEvents.Info(logger, Category,
+                $"RPCD uninstall on {who}: app={request.RemoveApp}, agent={request.RemoveAgent}, savedState={request.RemoveSavedState}, approved={request.Approved}, stage {progress.Stage}, request {progress.RequestId}");
+            return progress;
+        }
+
+        public override async Task<CancelUninstallRpcdResponse> CancelUninstallRpcd(UninstallRpcdWatchRequest request, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            RequireMutation(access, context);
+            bool sent = registry.CancelUninstallRpcd(request.MachineId, request.RequestId, access.GroupScope, out var error);
+            if (sent)
+                AgentEvents.Info(logger, Category, $"RPCD uninstall cancel sent to {request.MachineId} (request '{request.RequestId}')");
+            return new CancelUninstallRpcdResponse { Sent = sent, Error = sent ? string.Empty : error };
+        }
+
+        public override async Task WatchUninstallRpcd(UninstallRpcdWatchRequest request, IServerStreamWriter<UninstallRpcdProgress> responseStream, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            var (adminKeyConfigured, adminKeyValid) = MutationAuthority(access, context);
+            var opened = registry.OpenUninstallWatch(request.MachineId, request.RequestId, adminKeyConfigured, adminKeyValid, access.GroupScope);
+            if (opened.Denied)
+                throw new RpcException(new Status(StatusCode.PermissionDenied, opened.Error ?? ConsentPolicy.AdminKeyRequired));
+            if (opened.NotFound)
+                throw new RpcException(new Status(StatusCode.NotFound, opened.Error ?? AgentRegistry.UnknownAgentError));
+            if (opened.Offline)
+                throw new RpcException(new Status(StatusCode.FailedPrecondition, opened.Error ?? AgentRegistry.OfflineError));
+
+            var subscription = opened.Subscription ?? throw new RpcException(new Status(StatusCode.Internal, "The uninstall watch did not open"));
+            using var _ = subscription;
+            var token = context.CancellationToken;
+            try
+            {
+                if (!subscription.Replayed)
+                {
+                    using var ack = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    ack.CancelAfter(registry.UpdateAckTimeout);
+                    try
+                    {
+                        if (!await subscription.Reader.WaitToReadAsync(ack.Token).ConfigureAwait(false))
+                            throw new RpcException(new Status(StatusCode.FailedPrecondition, AgentRegistry.TooOldForUninstallError));
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        throw new RpcException(new Status(StatusCode.FailedPrecondition, AgentRegistry.TooOldForUninstallError));
+                    }
+                }
+
+                await foreach (var progress in subscription.Reader.ReadAllAsync(token).ConfigureAwait(false))
+                    await responseStream.WriteAsync(progress, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // The admin client disconnected.
+            }
+        }
+
         /// <summary>
         /// The same admin-key inputs <see cref="StartSession"/> uses. A relay ticket that may start a session unattended counts as the key.
         /// A shop-scoped caller who is not authorized for that is refused, the same as <see cref="StartSession"/>.

@@ -36,6 +36,7 @@ message AgentMessage {
     UpdateRpcdProgress update_rpcd = 4; // progress for an update_rpcd command; the relay forwards it to WatchUpdateRpcd
     MetricsBatch metrics = 5;           // scheduled metrics runs from the agent's outbox; the relay forwards them to WatchMetrics
     AlertBatch alerts = 6;              // alerts from the agent's outbox; the relay forwards them to WatchAlerts
+    UninstallRpcdProgress uninstall_rpcd = 7; // progress for an uninstall_rpcd command; the relay forwards it to WatchUninstallRpcd
   }
 }
 
@@ -55,6 +56,7 @@ message AgentHello {
   int64 alert_settings_revision = 13;        // revision of the alert setting the agent has saved (0 = none yet: its defaults)
   int32 utc_offset_minutes = 14;             // the PC's local time minus UTC, in minutes, now (with daylight saving)
   PowerSource power_source = 15;             // on AC or on battery now; POWER_UNKNOWN on older agents
+  string os_architecture = 16;               // Windows architecture: "x64" or "arm64" (not the agent process); empty on older agents
 }
 
 message Heartbeat {
@@ -122,6 +124,9 @@ message HubCommand {
     AlertSettingsCommand alert_settings = 11;       // the fleet admin's alert setting for this PC
     AlertStateCommand alert_state = 12;             // a technician or AI marked an alert handled or cleared in Admin
     CancelUpdateRpcdCommand cancel_update_rpcd = 13; // stop an update that is still waiting for the PC to be free
+    UninstallRpcdCommand uninstall_rpcd = 14;             // uninstall selected RPCD components; approved must be true
+    UninstallRpcdStatusCommand uninstall_rpcd_status = 15; // poll the latest uninstall, or the one named by request_id
+    CancelUninstallRpcdCommand cancel_uninstall_rpcd = 16; // stop an uninstall that is still waiting for the PC to be free
   }
 }
 
@@ -324,6 +329,42 @@ message UpdateRpcdProgress {
   string agent_version = 13;
 }
 
+// Uninstall selected RPCD components on the PC. The agent refuses unless approved is true and at least one target is true.
+// approved_by is an audit label only. It is not approval, and it must not carry a customer name.
+message UninstallRpcdCommand {
+  string request_id = 1;
+  bool remove_app = 2;
+  bool remove_agent = 3;
+  bool remove_saved_state = 4;
+  bool approved = 5;
+  string approved_by = 6;
+}
+
+// Stops an uninstall that is still in the "waiting" stage (the PC was busy when it was asked). The agent answers with an
+// uninstall_rpcd progress whose stage is "cancelled". An uninstall past waiting is not stopped. Empty request_id = the latest.
+message CancelUninstallRpcdCommand {
+  string request_id = 1;
+}
+
+// Empty request_id asks for the latest uninstall on this PC.
+message UninstallRpcdStatusCommand {
+  string request_id = 1;
+}
+
+// One pollable snapshot. terminal is true for refused, succeeded, failed, and cancelled.
+// waiting means the PC was busy (a check, fix, or session running): the agent starts the uninstall when it is free.
+// uninstalling means the selected components are being removed; if remove_agent is true the agent stream drops as it completes.
+message UninstallRpcdProgress {
+  string request_id = 1;
+  string stage = 2;
+  string detail = 3;
+  bool terminal = 4;
+  string error = 5;
+  bool remove_app = 6;
+  bool remove_agent = 7;
+  bool remove_saved_state = 8;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Used by the admin site (gRPC-Web).
 // ---------------------------------------------------------------------------------------------
@@ -341,6 +382,12 @@ service AgentAdmin {
   rpc WatchUpdateRpcd(UpdateRpcdWatchRequest) returns (stream UpdateRpcdProgress);
   // Asks the agent to stop an update that is still waiting for the PC to be free. The result arrives on WatchUpdateRpcd.
   rpc CancelUpdateRpcd(UpdateRpcdWatchRequest) returns (CancelUpdateRpcdResponse);
+  // Forwards UninstallRpcdCommand to that computer's agent and returns the first progress (often "waiting", "uninstalling", or a refusal).
+  rpc UninstallRpcd(UninstallRpcdAdminRequest) returns (UninstallRpcdProgress);
+  // Replays the latest progress first, then each change until terminal. request_id empty = the latest uninstall.
+  rpc WatchUninstallRpcd(UninstallRpcdWatchRequest) returns (stream UninstallRpcdProgress);
+  // Asks the agent to stop an uninstall that is still waiting for the PC to be free. The result arrives on WatchUninstallRpcd.
+  rpc CancelUninstallRpcd(UninstallRpcdWatchRequest) returns (CancelUninstallRpcdResponse);
   // Scheduled metrics runs as agents upload them, for the computers the caller may see. Nothing is kept on the relay: a run
   // stays in the agent's outbox until AckMetrics, so a subscriber that was away gets it on the agent's next upload.
   rpc WatchMetrics(google.protobuf.Empty) returns (stream MetricsUpload);
@@ -426,6 +473,25 @@ message CancelUpdateRpcdResponse {
   string error = 2;   // "That computer is offline", "No such computer"
 }
 
+message UninstallRpcdAdminRequest {
+  string machine_id = 1;
+  bool remove_app = 2;
+  bool remove_agent = 3;
+  bool remove_saved_state = 4;
+  bool approved = 5;
+  string approved_by = 6;
+}
+
+message UninstallRpcdWatchRequest {
+  string machine_id = 1;
+  string request_id = 2;
+}
+
+message CancelUninstallRpcdResponse {
+  bool sent = 1;
+  string error = 2;   // "That computer is offline", "No such computer"
+}
+
 message AgentInfo {
   string machine_id = 1;
   string machine_name = 2;
@@ -446,6 +512,7 @@ message AgentInfo {
   int64 alert_settings_revision = 17;        // the alert-settings revision the agent last reported
   int32 utc_offset_minutes = 18;             // from the last hello or heartbeat
   PowerSource power_source = 19;             // from the last hello or heartbeat
+  string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
 }
 
 message AgentList {

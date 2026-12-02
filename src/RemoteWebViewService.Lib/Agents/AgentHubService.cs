@@ -132,6 +132,11 @@ namespace PeakSWC.RemoteWebView.Agents
                     if (update != null)
                         LogUpdate(hello, update);
                     break;
+                case AgentMessage.BodyOneofCase.UninstallRpcd:
+                    var uninstall = registry.OnUninstallProgress(connection, message.UninstallRpcd);
+                    if (uninstall != null)
+                        LogUninstall(hello, uninstall);
+                    break;
                 case AgentMessage.BodyOneofCase.Metrics:
                     int delivered = registry.OnMetrics(connection, message.Metrics);
                     logger.LogDebug("Agent {MachineId} uploaded {Count} metrics run(s) to {Watchers} watcher(s)", hello.MachineId, message.Metrics.Runs.Count, delivered);
@@ -203,6 +208,22 @@ namespace PeakSWC.RemoteWebView.Agents
             }
 
             string message = $"RPCD update {progress.Stage} on {where}: {FirstSentence(progress.Error, progress.Detail)}";
+            if (progress.Stage is "failed" or "refused")
+                AgentEvents.Warn(logger, message);
+            else
+                AgentEvents.Info(logger, Category, message);
+        }
+
+        private void LogUninstall(AgentHello hello, UninstallRpcdProgress progress)
+        {
+            string where = $"{hello.MachineName} ({hello.MachineId}), request {progress.RequestId}";
+            if (!AgentRegistry.IsUninstallTerminal(progress))
+            {
+                logger.LogDebug("RPCD uninstall {Stage} on {Where}: {Detail}", progress.Stage, where, progress.Detail);
+                return;
+            }
+
+            string message = $"RPCD uninstall {progress.Stage} on {where}: {FirstSentence(progress.Error, progress.Detail)}";
             if (progress.Stage is "failed" or "refused")
                 AgentEvents.Warn(logger, message);
             else

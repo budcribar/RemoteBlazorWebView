@@ -48,4 +48,18 @@ namespace PeakSWC.RemoteWebView.Agent
     public sealed partial class CancelUpdateRpcdCommand;
     [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
     public sealed partial class CancelUpdateRpcdResponse;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class UninstallRpcdCommand;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class UninstallRpcdStatusCommand;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class UninstallRpcdProgress;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class UninstallRpcdAdminRequest;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class UninstallRpcdWatchRequest;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class CancelUninstallRpcdCommand;
+    [Experimental(global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.AgentRegistry, UrlFormat = global::PeakSWC.RemoteWebView.Agents.ExperimentalApi.UrlFormat)]
+    public sealed partial class CancelUninstallRpcdResponse;
 }
