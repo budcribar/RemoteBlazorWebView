@@ -339,6 +339,8 @@ namespace PeakSWC.RemoteWebView.Agents
                         failed.Add(stored);
                 }
 
+                CompleteUninstallOnDisconnectNoLock(entry);
+
                 NotifyChangedNoLock();
                 return true;
             }
@@ -891,6 +893,7 @@ namespace PeakSWC.RemoteWebView.Agents
             {
                 SweepAgentsNoLock(now, wentOffline, forgotten, toCancel);
                 SweepLaunchesNoLock(now);
+                SweepUninstallsNoLock(now);
                 SweepUpdatesNoLock(now);
 
                 if (wentOffline.Count > 0 || forgotten.Count > 0)
@@ -1144,6 +1147,9 @@ namespace PeakSWC.RemoteWebView.Agents
             public PendingUpdateAck? PendingAck { get; set; }
             public string? LatestUpdateRequestId { get; set; }
             public List<Channel<UpdateRpcdProgress>> UpdateWatchers { get; } = [];
+            public PendingUninstallAck? PendingUninstallAck { get; set; }
+            public string? LatestUninstallRequestId { get; set; }
+            public List<Channel<UninstallRpcdProgress>> UninstallWatchers { get; } = [];
         }
 
         private sealed class UpdateEntry(string requestId, string machineId)
