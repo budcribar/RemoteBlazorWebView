@@ -25,6 +25,7 @@ use std::path::Path;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response as GrpcResponse, Status, Streaming, transport::Server};
+use tower_http::cors::{Any, CorsLayer};
 use tracing::{Event as TraceEvent, Subscriber, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
 use uuid::Uuid;
@@ -78,11 +79,14 @@ struct Session {
     markup: String,
     process_name: String,
     host_name: String,
+    pid: i32,
     group: String,
     app_key: String,
     owner_key: String,
     voice: Option<Arc<VoiceRoom>>,
     owner_holds_app: std::sync::atomic::AtomicBool,
+    owner_page_served: std::sync::atomic::AtomicBool,
+    page_served: std::sync::atomic::AtomicBool,
     owner_token: RwLock<String>,
     enable_mirrors: bool,
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
@@ -2467,6 +2471,7 @@ impl WebViewIpc for WebViewService {
             markup: request.markup,
             process_name: request.process_name,
             host_name: request.host_name,
+            pid: request.pid,
             group,
             app_key: request.app_key,
             owner_token: RwLock::new(if request.owner_key.is_empty() {
@@ -2477,6 +2482,8 @@ impl WebViewIpc for WebViewService {
             owner_key: request.owner_key,
             voice: VoiceRoom::create(&request.voice_host_key),
             owner_holds_app: std::sync::atomic::AtomicBool::new(false),
+            owner_page_served: std::sync::atomic::AtomicBool::new(false),
+            page_served: std::sync::atomic::AtomicBool::new(false),
             enable_mirrors: request.enable_mirrors,
             create_tx: tx.clone(),
             browser_messages,
@@ -3753,6 +3760,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let grpc_server = Server::builder()
         .accept_http1(true)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
         .layer(tonic_web::GrpcWebLayer::new())
         .add_service(WebViewIpcServer::new(grpc_service))
         .add_service(BrowserIpcServer::new(browser_service))
@@ -4130,6 +4143,174 @@ async fn start_app(
     response
 }
 
+async fn nested_refresh(
+    state: AppState,
+    id: String,
+    unused: String,
+    query: HashMap<String, String>,
+    raw_query: String,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !unused.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return serve_file_path(state, id, unused, raw_query, headers, None).await;
+    }
+    let Ok(parsed) = Uuid::parse_str(&id) else {
+        return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
+    };
+    let id = parsed.to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let session = loop {
+        if let Some(session) = state.sessions.read().await.get(&id).cloned() {
+            if session.file_tx.read().await.is_some() {
+                break Some(session);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let Some(session) = session else {
+        if !remote_ticket_is_authenticated(&state, &headers) {
+            return ticket_challenge(&state, &headers, &format!("/{id}/{unused}"));
+        }
+        let html = format!(
+            "<!doctype html><html><head><title>Restart Failed</title></head><body><div style='color:#a94442;background:#f2dede;text-align:center;font:large Verdana'><p>Failed to start {id}.</p><p>Client id not found.</p></div></body></html>"
+        );
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| text_response(StatusCode::NOT_FOUND, "Client id not found."));
+    };
+    let owner_role = query.get("role").is_some_and(|value| value == "owner");
+    let owner_key_matches = owner_role
+        && query
+            .get("key")
+            .is_some_and(|key| key == &session.owner_key);
+    let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
+    let owner_token = session.owner_token.read().await.clone();
+    let has_owner_cookie = owner_cookie
+        .as_deref()
+        .is_some_and(|value| value == owner_token);
+    let owner_request =
+        (session.owner_key.is_empty() && owner_role) || owner_key_matches || has_owner_cookie;
+    if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
+        return session_access_denied(&state, &headers, &format!("/{id}/{unused}"));
+    }
+    if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
+        return redirect(&format!("/mirror/{id}"));
+    }
+
+    let owner_first_page = has_owner_cookie
+        && !session
+            .owner_page_served
+            .load(std::sync::atomic::Ordering::Acquire);
+    if !session
+        .page_served
+        .load(std::sync::atomic::Ordering::Acquire)
+        || owner_first_page
+    {
+        return root_page(
+            State(state),
+            AxumPath(id),
+            Query(query),
+            RawQuery(Some(raw_query)),
+            headers,
+        )
+        .await;
+    }
+
+    let _ = session
+        .create_tx
+        .send(Ok(WebMessageResponse {
+            response: "refreshed:".into(),
+            url: String::new(),
+            cookies: String::new(),
+        }))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut client_shutdown = false;
+    loop {
+        let current = state.sessions.read().await.get(&id).cloned();
+        if current
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, &session))
+        {
+            client_shutdown = true;
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if client_shutdown {
+        let process_name = html_escape(&session.process_name);
+        let host_name = html_escape(&session.host_name);
+        let title = if session.process_name.trim().is_empty() || session.host_name.trim().is_empty()
+        {
+            "Restarting".to_string()
+        } else {
+            format!("Restarting <b>{process_name}</b> on host <b>{host_name}</b>")
+        };
+        let html = format!(
+            "<!doctype html><html lang='en'><head><title>Restarting...</title><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><script>var x=new XMLHttpRequest();x.onreadystatechange=function(){{if(x.readyState===4&&x.status===200)location.assign('/app/{id}');else if(x.readyState===4&&(x.status===408||x.status===400))document.getElementById('restarting').innerHTML=x.responseText;}};x.open('GET','/wait/{id}',true);x.send();</script></head><body style='margin:0;height:100%;background:#f1f2f3'><div id='restarting' style='margin:20px;text-align:center'><h1>{title}</h1><p>Waiting for the app to start again...</p></div></body></html>"
+        );
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| {
+                text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to create restart page",
+                )
+            });
+    }
+
+    let _ = session
+        .create_tx
+        .send(Ok(WebMessageResponse {
+            response: "shutdown:".into(),
+            url: String::new(),
+            cookies: String::new(),
+        }))
+        .await;
+    let mut sessions = state.sessions.write().await;
+    if sessions
+        .get(&id)
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        sessions.remove(&id);
+        let _ = state.client_events.send(());
+    }
+    let html = format!(
+        "<!doctype html><html><head><title>Restart Failed</title></head><body><div style='color:#a94442;background:#f2dede;text-align:center;font:large Verdana'><p>Failed to restart {}.</p><p>Running with Pid {} on system {}.</p></div></body></html>",
+        html_escape(&session.process_name),
+        session.pid,
+        html_escape(&session.host_name)
+    );
+    Response::builder()
+        .status(StatusCode::INTERNAL_SERVER_ERROR)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(html))
+        .unwrap_or_else(|_| {
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to create restart failure page",
+            )
+        })
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 async fn root_page(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -4185,7 +4366,9 @@ async fn root_page(
             .await;
     }
     let host_path = session.html_host_path.read().await.clone();
-    serve_file_path(
+    let has_owner_cookie =
+        cookie_value(&headers, &format!("rbwv-owner-{id}")).is_some_and(|value| value == token);
+    let response = serve_file_path(
         state,
         id,
         host_path,
@@ -4193,7 +4376,18 @@ async fn root_page(
         headers,
         controller_key,
     )
-    .await
+    .await;
+    if response.status().is_success() {
+        session
+            .page_served
+            .store(true, std::sync::atomic::Ordering::Release);
+        if has_owner_cookie {
+            session
+                .owner_page_served
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    response
 }
 
 async fn mirror_page(
@@ -4263,7 +4457,7 @@ async fn mirror_page(
     } else {
         None
     };
-    serve_file_path(
+    let response = serve_file_path(
         state,
         id,
         host_path,
@@ -4271,7 +4465,13 @@ async fn mirror_page(
         headers,
         voice_key,
     )
-    .await
+    .await;
+    if response.status().is_success() {
+        session
+            .page_served
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    response
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -4305,9 +4505,21 @@ fn redirect(location: &str) -> Response<Body> {
 async fn serve_file(
     State(state): State<AppState>,
     AxumPath((id, path)): AxumPath<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response<Body> {
+    if !path.contains('/') && path.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return nested_refresh(
+            state,
+            id,
+            path,
+            query,
+            raw_query.unwrap_or_default(),
+            headers,
+        )
+        .await;
+    }
     serve_file_path(
         state,
         id,

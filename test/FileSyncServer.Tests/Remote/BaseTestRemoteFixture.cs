@@ -21,8 +21,8 @@ namespace FileSyncServer.Tests.Remote
         public IPlaywright PlaywrightInstance { get; private set; } = default!;
         public IBrowser Browser { get; private set; } = default!;
         public List<IPage> Pages { get; private set; } = new();
-        public string Url { get; } = @"https://localhost:5001/";
-        public string GrpcUrl { get; private set; } = @"https://localhost:5001/";
+        public string Url { get; } = Utilities.HttpServerUrl + "/";
+        public string GrpcUrl { get; private set; } = Utilities.GrpcServerUrl;
         public GrpcChannel? Channel { get; private set; }
         public List<string> Ids { get; private set; } = new();
         public Process? ServerProcess { get; private set; }
@@ -69,12 +69,6 @@ namespace FileSyncServer.Tests.Remote
             });
 
             // Initialize gRPC channel
-            string? envVarValue = Environment.GetEnvironmentVariable("Rust");
-            if (envVarValue != null)
-            {
-                GrpcUrl = @"https://localhost:5002/";
-            }
-
             Channel = GrpcChannel.ForAddress(GrpcUrl);
         }
 

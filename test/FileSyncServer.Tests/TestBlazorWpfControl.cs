@@ -51,8 +51,8 @@ namespace FileSyncServer.Tests
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     webView.Id = Guid.NewGuid();
-                    webView.ServerUri = new Uri("https://localhost:5001");
-                    // webView.GrpcBaseUri = new Uri("https://localhost:5002");
+                    webView.ServerUri = Utilities.HttpServerUri;
+                    // webView.GrpcBaseUri = Utilities.GrpcServerUri;
 
                     webView.HostPage = @"wwwroot\index.html";
                     webView.EnableMirrors = true;
@@ -74,7 +74,7 @@ namespace FileSyncServer.Tests
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     webView.Id = Guid.NewGuid();
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
                     webView.Group = "group";
                 });
@@ -95,7 +95,7 @@ namespace FileSyncServer.Tests
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     webView.Id = Guid.NewGuid();
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
                     webView.Markup = "markup";
                 });
@@ -116,7 +116,7 @@ namespace FileSyncServer.Tests
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     webView.Id = Guid.NewGuid();
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
                     webView.PingIntervalSeconds = 50;
                 });
@@ -135,7 +135,7 @@ namespace FileSyncServer.Tests
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 webView.Id = Guid.NewGuid();
-                webView.ServerUri = new Uri("https://localhost:5001");
+                webView.ServerUri = Utilities.HttpServerUri;
                 webView.HostPage = @"wwwroot\index.html";
             });
 
@@ -161,7 +161,7 @@ namespace FileSyncServer.Tests
             {
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
                 });
             });
@@ -182,9 +182,9 @@ namespace FileSyncServer.Tests
                 await Application.Current.Dispatcher.InvokeAsync(() =>
                 {
                     webView.Id = Guid.NewGuid();
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
-                    webView.GrpcBaseUri = new Uri("https://localhost:5002");
+                    webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 });
             });
 
@@ -204,7 +204,7 @@ namespace FileSyncServer.Tests
                 {
                     webView.Id = Guid.NewGuid();
                     webView.HostPage = @"wwwroot\index.html";
-                    webView.ServerUri = new Uri("https://localhost:5001");
+                    webView.ServerUri = Utilities.HttpServerUri;
                 });
             });
 
@@ -221,8 +221,8 @@ namespace FileSyncServer.Tests
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 webView.Id = Guid.NewGuid();
-                webView.ServerUri = new Uri("https://localhost:5001");
-                // webView.GrpcBaseUri = new Uri("https://localhost:5002");
+                webView.ServerUri = Utilities.HttpServerUri;
+                // webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.HostPage = @"wwwroot\index.html";
             });
@@ -240,8 +240,8 @@ namespace FileSyncServer.Tests
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 webView.Id = Guid.NewGuid();
-                webView.ServerUri = new Uri("https://localhost:5001");
-                webView.GrpcBaseUri = new Uri("https://localhost:5001");
+                webView.ServerUri = Utilities.HttpServerUri;
+                webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.PingIntervalSeconds = 33;
                 webView.Group = "group";

@@ -11,6 +11,7 @@
         # Tests only: skips the clean, the script bundle and every publish, and uses what the last run built. For a rerun
         # after changing test code only. A change to the product (C#, the page script, the tutorial apps) needs a run without it.
         [switch] $NoBuild = $false,
+		# Builds and runs rust/remote-webview-server instead of RemoteWebViewService.
 		[switch] $Rust = $false
     )
 
@@ -50,16 +51,18 @@ function Invoke-RunTestsFast {
     Write-Host -ForegroundColor Cyan "Fast path: filter '$Filter'. Desktop and tutorial Playwright tests are Category=Slow and are not run."
     Push-Location $root
     try {
-        & dotnet build src/RemoteWebViewService/RemoteWebViewService.csproj -c NoAuthorization -p:Platform=x64 -p:EnableWindowsTargeting=true -p:PackAsTool=false -p:GeneratePackageOnBuild=false
-        if ($LASTEXITCODE -ne 0) { Write-Error "NoAuthorization build failed ($LASTEXITCODE)."; exit $LASTEXITCODE }
-        $deps = Get-ChildItem -Path src/RemoteWebViewService/bin -Recurse -Filter RemoteWebViewService.deps.json |
-            Where-Object { $_.FullName -match 'NoAuthorization' } |
-            Select-Object -First 1
-        if (-not $deps) { Write-Error "NoAuthorization deps file was not produced."; exit 1 }
-        $depsText = Get-Content -Raw -LiteralPath $deps.FullName
-        if ($depsText -match 'ShopIdentity' -or $depsText -match 'Sqlite' -or $depsText -match 'RemoteTicket') {
-            Write-Error "NoAuthorization deps reference Shop Identity, SQLite, or RemoteTicket: $($deps.FullName)"
-            exit 1
+        if (-not $Rust) {
+            & dotnet build src/RemoteWebViewService/RemoteWebViewService.csproj -c NoAuthorization -p:Platform=x64 -p:EnableWindowsTargeting=true -p:PackAsTool=false -p:GeneratePackageOnBuild=false
+            if ($LASTEXITCODE -ne 0) { Write-Error "NoAuthorization build failed ($LASTEXITCODE)."; exit $LASTEXITCODE }
+            $deps = Get-ChildItem -Path src/RemoteWebViewService/bin -Recurse -Filter RemoteWebViewService.deps.json |
+                Where-Object { $_.FullName -match 'NoAuthorization' } |
+                Select-Object -First 1
+            if (-not $deps) { Write-Error "NoAuthorization deps file was not produced."; exit 1 }
+            $depsText = Get-Content -Raw -LiteralPath $deps.FullName
+            if ($depsText -match 'ShopIdentity' -or $depsText -match 'Sqlite' -or $depsText -match 'RemoteTicket') {
+                Write-Error "NoAuthorization deps reference Shop Identity, SQLite, or RemoteTicket: $($deps.FullName)"
+                exit 1
+            }
         }
         $projects = @(
             'test\StaticContentCache.Tests\StaticContentCache.Tests.csproj',
@@ -102,8 +105,25 @@ if ($Fast -and $Build) {
     Write-Error "-Fast runs tests. It cannot be combined with -Build."
     exit 1
 }
+if ($Rust) {
+    $env:Rust = 'true'
+    $env:DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT = '1'
+    $localCargoHome = Join-Path $PSScriptRoot '.toolchains\cargo'
+    if (Test-Path (Join-Path $localCargoHome 'bin\cargo.exe')) {
+        $env:CARGO_HOME = $localCargoHome
+        $env:RUSTUP_HOME = Join-Path $PSScriptRoot '.toolchains\rustup'
+        $env:Path = (Join-Path $localCargoHome 'bin') + [IO.Path]::PathSeparator + $env:Path
+    }
+}
 if ($Fast) {
     if ($Filter) { $Filter = "($Filter)&Category!=Slow" } else { $Filter = 'Category!=Slow' }
+    if ($Rust) {
+        Push-Location $PSScriptRoot
+        try {
+            & cargo build --manifest-path rust\remote-webview-server\Cargo.toml --release
+            if ($LASTEXITCODE -ne 0) { Write-Error "Rust relay build failed ($LASTEXITCODE)."; exit $LASTEXITCODE }
+        } finally { Pop-Location }
+    }
     Invoke-RunTestsFast
     $script:RunTestsSucceeded = $true
     return
@@ -468,18 +488,21 @@ if ($NoBuild) {
     # Everything the desktop and browser tests start must already be there from an earlier run.
     $needed = @(
         'src\RemoteWebView.Blazor.JS\dist\remote.blazor.desktop.js',
-        'src\RemoteWebViewService\bin\publishNoAuth\RemoteWebViewService.exe',
         '..\RemoteBlazorWebViewTutorial\RemoteBlazorWebViewTutorial.WpfApp\bin\publish',
         '..\RemoteBlazorWebViewTutorial\RemoteBlazorWebViewTutorial.WinFormsApp\bin\publish',
         '..\RemoteBlazorWebViewTutorial\RemoteBlazorWebViewTutorial\bin\publish'
     )
+    if ($Rust) {
+        $needed += 'rust\remote-webview-server\target\release\remote-webview-server.exe'
+    } else {
+        $needed += 'src\RemoteWebViewService\bin\publishNoAuth\RemoteWebViewService.exe'
+    }
     $missing = @($needed | Where-Object { -not (Test-Path -LiteralPath $_) })
     if ($missing.Count -gt 0) {
         Write-Error ("-NoBuild needs the output of an earlier run, and these are missing: " + ($missing -join ', ') + ". Run without -NoBuild first.")
         exit 1
     }
     Write-Host -ForegroundColor Yellow "No build: testing what the last run built. Only changes to test code are picked up."
-    if ($Rust -eq $true) { $env:Rust = "true" }
 } else {
 
 Write-Host -ForegroundColor GREEN "Clean artifacts"
@@ -534,27 +557,12 @@ Invoke-RunTestsNative dotnet publish -c Release --self-contained true -r win-x64
 
 if ($Rust -eq $true)
 {
-	 Write-Host -ForegroundColor GREEN "Build Release http_to_grpc_bridge"
-	 Set-Location .\..\http_to_grpc_bridge
-	 Invoke-RunTestsNative cargo b --release
-	 Invoke-RunTestsNative cargo build --release
-     if (-not $?)
-     {
-        Write-Host -ForegroundColor Red "Cargo build failed. Exiting..."
-        exit 1
-     } else
-	 {
-		Write-Host -ForegroundColor Green "http_to_grpc_bridge Build succeeded. Copying executable..."
-        $sourcePath = ".\target\release\http_to_grpc_bridge.exe"
-        $destinationPath = "$currentDirectory\..\http_to_grpc_bridge\http_to_grpc_bridge.exe"
-        
-        # Copy the file, allowing overwrite
-        Copy-Item -Path $sourcePath -Destination $destinationPath -Force
-        
-        Write-Host -ForegroundColor Green "Copy completed."
-	 }
-	 Set-Location $currentDirectory
-	 $env:Rust = "true"
+	Write-Host -ForegroundColor GREEN "Build Release RemoteBlazorWebView Rust relay"
+	Invoke-RunTestsNative cargo build --manifest-path rust\remote-webview-server\Cargo.toml --release
+	if ($LASTEXITCODE -ne 0) {
+		Write-Error "Rust relay build failed ($LASTEXITCODE)."
+		exit $LASTEXITCODE
+	}
 } else
 {
     Write-Host -ForegroundColor GREEN "Publish RemoteWebViewService"
@@ -723,7 +731,7 @@ $compress = @{
   DestinationPath = "artifacts\Release.Zip"
 }
 
-if ($env:EnvBuildMode -eq 'Release' -and -not $NoBuild) {
+if ($env:EnvBuildMode -eq 'Release' -and -not $NoBuild -and -not $Rust) {
 	Compress-Archive @compress -Force
 }
 

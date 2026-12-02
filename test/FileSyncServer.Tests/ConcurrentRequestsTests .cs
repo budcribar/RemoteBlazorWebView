@@ -67,7 +67,7 @@ namespace FileSyncServer.Tests
 
             using var client = new HttpClient(handler)
             {
-                BaseAddress = new Uri("https://localhost:5001"),
+                BaseAddress = Utilities.HttpServerUri,
                 Timeout = TimeSpan.FromMinutes(5) // Adjust as necessary
             };
             client.DefaultRequestVersion = HttpVersion.Version11;

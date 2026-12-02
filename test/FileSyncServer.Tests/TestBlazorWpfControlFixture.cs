@@ -25,13 +25,8 @@ namespace FileSyncServer.Tests
             if (!OperatingSystem.IsWindows())
                 return;
 
-            string grpcUrl = @"https://localhost:5001/";
             GrpcChannel? channel;
-            string? envVarValue = Environment.GetEnvironmentVariable("Rust");
-            if (!string.IsNullOrEmpty(envVarValue))
-                grpcUrl = @"https://localhost:5002/";
-
-            channel = GrpcChannel.ForAddress(grpcUrl);
+            channel = GrpcChannel.ForAddress(Utilities.GrpcServerUrl);
             Process = Utilities.StartServer();
 
             for (int i = 0; i < 10; i++)

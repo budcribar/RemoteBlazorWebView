@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -81,7 +81,7 @@ namespace FileSyncServer.Tests
 
             using var client = new HttpClient(handler)
             {
-                BaseAddress = new Uri("https://localhost:5001"),
+                BaseAddress = Utilities.HttpServerUri,
                 Timeout = TimeSpan.FromMinutes(10) // Adjust as necessary
             };
 
@@ -165,7 +165,7 @@ namespace FileSyncServer.Tests
 
             var tasks = new List<Task<(Guid ClientId, string FileName, HttpStatusCode Status, string Content)>> ();
 
-            var httpClient = new HttpClient { BaseAddress = new Uri("https://localhost:5001") };
+            var httpClient = new HttpClient { BaseAddress = Utilities.HttpServerUri };
 
             // Act
             for (int i = 0; i < numberOfClients; i++)

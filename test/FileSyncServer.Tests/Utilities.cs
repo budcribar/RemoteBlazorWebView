@@ -11,6 +11,7 @@ using Google.Protobuf.WellKnownTypes;
 using Grpc.Net.Client;
 using System.Security.AccessControl;
 using System.Net;
+using System.Net.Sockets;
 using PeakSWC.RemoteWebView;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
@@ -20,6 +21,38 @@ namespace FileSyncServer.Tests
 {
     public static partial class Utilities
     {
+        static Utilities()
+        {
+            if (IsRust)
+            {
+                AppContext.SetSwitch("System.Net.Http.SocketsHttpHandler.Http2UnencryptedSupport", true);
+                base_URL = HttpServerUrl;
+            }
+        }
+
+        public static bool IsRust => string.Equals(Environment.GetEnvironmentVariable("Rust"), "true", StringComparison.OrdinalIgnoreCase);
+        public static string HttpServerUrl => IsRust ? "http://127.0.0.1:5001" : "https://localhost:5001";
+        public static string GrpcServerUrl => IsRust ? "http://127.0.0.1:5002" : "https://localhost:5001";
+        public static Uri HttpServerUri => new(HttpServerUrl);
+        public static Uri GrpcServerUri => new(GrpcServerUrl);
+
+        private static string RepositoryRoot
+        {
+            get
+            {
+                foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+                {
+                    for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
+                    {
+                        if (File.Exists(Path.Combine(directory.FullName, "runtests.ps1")) &&
+                            Directory.Exists(Path.Combine(directory.FullName, "rust", "remote-webview-server")))
+                            return directory.FullName;
+                    }
+                }
+                throw new DirectoryNotFoundException("Could not locate the RemoteBlazorWebView repository root.");
+            }
+        }
+
         #region Server
 
         static string GetParentProcessName()
@@ -80,14 +113,12 @@ namespace FileSyncServer.Tests
 
         private static void WaitUntilServerPortClosed()
         {
-            using var httpClient = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
             for (int i = 0; i < 50; i++)
             {
                 try
                 {
-                    using var resp = httpClient.GetAsync("https://localhost:5001/health").GetAwaiter().GetResult();
-                    if (!resp.IsSuccessStatusCode)
-                        return;
+                    using var client = new TcpClient();
+                    client.Connect("127.0.0.1", 5001);
                 }
                 catch
                 {
@@ -105,7 +136,7 @@ namespace FileSyncServer.Tests
                 try
                 {
                     if (process.HasExited)
-                        throw new InvalidOperationException($"RemoteWebViewService exited with code {process.ExitCode} before https://localhost:5001/health responded.");
+                        throw new InvalidOperationException($"RemoteWebViewService exited with code {process.ExitCode} before {HttpServerUrl}/health responded.");
                 }
                 catch (InvalidOperationException ex) when (ex.Message.StartsWith("RemoteWebViewService exited", StringComparison.Ordinal))
                 {
@@ -118,7 +149,7 @@ namespace FileSyncServer.Tests
 
                 try
                 {
-                    using var resp = httpClient.GetAsync("https://localhost:5001/health").GetAwaiter().GetResult();
+                    using var resp = httpClient.GetAsync($"{HttpServerUrl}/health").GetAwaiter().GetResult();
                     if (resp.IsSuccessStatusCode)
                         return;
                 }
@@ -126,7 +157,7 @@ namespace FileSyncServer.Tests
                 Thread.Sleep(100);
             }
 
-            throw new TimeoutException("RemoteWebViewService did not answer https://localhost:5001/health within 20s after the previous server exited.");
+            throw new TimeoutException($"RemoteWebViewService did not answer {HttpServerUrl}/health within 20s after the previous server exited.");
         }
 
         public static Process StartCsharpServer()
@@ -138,12 +169,11 @@ namespace FileSyncServer.Tests
             WaitUntilServerPortClosed();
 #endif
 #if DEBUG_SERVER
-            var relative = @"RemoteBlazorWebView\src\RemoteWebViewService\bin\x64\Debug\net11.0";
+            var workingDirectory = Path.Combine(RepositoryRoot, "src", "RemoteWebViewService", "bin", "x64", "Debug", "net11.0");
 #else
-            var relative = @"RemoteBlazorWebView\src\RemoteWebViewService\bin\publishNoAuth";
+            var workingDirectory = Path.Combine(RepositoryRoot, "src", "RemoteWebViewService", "bin", "publishNoAuth");
 #endif
             var executable = @"RemoteWebViewService.exe";
-            var workingDirectory = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), RelativeRoot, relative));
             var f = Path.Combine(workingDirectory, executable);
 
             Process process = new();
@@ -160,29 +190,34 @@ namespace FileSyncServer.Tests
 
         public static Process StartServer()
         {
-            string? envVarValue = Environment.GetEnvironmentVariable(variable: "Rust");
-            if (envVarValue != null) return StartRustServer();
+            if (IsRust) return StartRustServer();
             return StartCsharpServer();
         }
 
         public static Process StartRustServer()
         {
-
             Stopwatch sw = new();
             sw.Start();
-
-            Process.GetProcesses().FirstOrDefault(p => p.ProcessName == "http_to_grpc_bridge")?.Kill();
-            var relative = @"http_to_grpc_bridge";
-            var executable = @"http_to_grpc_bridge.exe";
-            var workingDirectory = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), RelativeRoot, relative));
+            StopNamedProcesses("RemoteWebViewService");
+            StopNamedProcesses("remote-webview-server");
+            WaitUntilServerPortClosed();
+            var workingDirectory = Path.Combine(RepositoryRoot, "rust", "remote-webview-server", "target", "release");
+            var executable = "remote-webview-server.exe";
             var f = Path.Combine(workingDirectory, executable);
+            if (!File.Exists(f))
+                throw new FileNotFoundException("Rust relay executable not found. Build it with runtests.ps1 -Rust first.", f);
 
             Process process = new();
             process.StartInfo.FileName = f;
             process.StartInfo.WorkingDirectory = workingDirectory;
-            process.StartInfo.UseShellExecute = true;
-
+            process.StartInfo.UseShellExecute = false;
+            process.StartInfo.CreateNoWindow = true;
+            process.StartInfo.Environment["REMOTEWEBVIEW_HTTP_ADDR"] = "127.0.0.1:5001";
+            process.StartInfo.Environment["REMOTEWEBVIEW_GRPC_ADDR"] = "127.0.0.1:5002";
+            process.StartInfo.Environment["REMOTEWEBVIEW_GRPC_PUBLIC_URI"] = GrpcServerUrl;
+            process.StartInfo.Environment["REMOTEWEBVIEW_HTTP_PUBLIC_URI"] = HttpServerUrl;
             process.Start();
+            WaitForServerHealth(process);
             Debug.WriteLine($"Started RUST server in {sw.Elapsed}");
             return process;
         }
@@ -194,7 +229,7 @@ namespace FileSyncServer.Tests
             Stopwatch sw = new();
             sw.Start();
 
-            var project = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), RelativeRoot, @"RemoteBlazorWebView\src\RemoteWebViewService\RemoteWebViewService.csproj"));
+            var project = Path.Combine(RepositoryRoot, "src", "RemoteWebViewService", "RemoteWebViewService.csproj");
 
             Process process = new();
             process.StartInfo.FileName = "dotnet";
@@ -291,14 +326,7 @@ namespace FileSyncServer.Tests
 
         private static string RelativeRoot
         {
-            get
-            {
-                var ppn = GetParentProcessName();
-                if (ppn == "vstest.console")
-                    return @"..\..\..\..\..\..\..\..\"; // visual studio
-                else
-                    return @"..\..\..\..\..\..\..\"; // // powershell
-            }
+            get => Path.GetRelativePath(Directory.GetCurrentDirectory(), Directory.GetParent(RepositoryRoot)!.FullName);
         }
 
         #region WebView
@@ -348,7 +376,7 @@ namespace FileSyncServer.Tests
 
         #region Common
 
-        public static string JavascriptFile => Path.Combine(RelativeRoot, @"RemoteBlazorWebView\src\RemoteWebView.Blazor.JS\dist\remote.blazor.desktop.js");
+        public static string JavascriptFile => Path.Combine(RepositoryRoot, "src", "RemoteWebView.Blazor.JS", "dist", "remote.blazor.desktop.js");
 
         public static string BASEURL { get => base_URL; set => base_URL = value; }
 
@@ -695,7 +723,7 @@ namespace FileSyncServer.Tests
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler
-            using var channel = GrpcChannel.ForAddress(BASEURL, new GrpcChannelOptions { HttpHandler = httpHandler });
+            using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
             var client = new WebViewIPC.WebViewIPCClient(channel);
             var ids = await client.GetIdsAsync(new Empty());
             return ids.Responses.ToList();
@@ -706,7 +734,7 @@ namespace FileSyncServer.Tests
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler
-            using var channel = GrpcChannel.ForAddress(BASEURL, new GrpcChannelOptions { HttpHandler = httpHandler });
+            using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
 
             // Create the WebViewIPC client
             var grpcClient = new ClientIPC.ClientIPCClient(channel);
@@ -726,7 +754,7 @@ namespace FileSyncServer.Tests
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler
-            using var channel = GrpcChannel.ForAddress(BASEURL, new GrpcChannelOptions { HttpHandler = httpHandler });
+            using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
 
             // Create the WebViewIPC client
             var grpcClient = new ClientIPC.ClientIPCClient(channel);
@@ -746,7 +774,7 @@ namespace FileSyncServer.Tests
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler
-            using var channel = GrpcChannel.ForAddress(BASEURL, new GrpcChannelOptions { HttpHandler = httpHandler });
+            using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
 
             // Create the WebViewIPC client
             var grpcClient = new ClientIPC.ClientIPCClient(channel);
@@ -760,7 +788,7 @@ namespace FileSyncServer.Tests
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler
-            using var channel = GrpcChannel.ForAddress(BASEURL, new GrpcChannelOptions { HttpHandler = httpHandler });
+            using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
 
             // Create the WebViewIPC client
             var grpcClient = new ClientIPC.ClientIPCClient(channel);
@@ -770,8 +798,9 @@ namespace FileSyncServer.Tests
         }
         private static string base_URL = "https://localhost:5001";
 
-        public static async Task ShutdownAsync(string id, string url = "https://localhost:5001")
+        public static async Task ShutdownAsync(string id, string? url = null)
         {
+            url ??= GrpcServerUrl;
             var httpHandler = new HttpClientHandler();
 
             // Create the gRPC channel with the custom handler

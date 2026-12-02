@@ -1319,6 +1319,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-web",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
