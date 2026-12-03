@@ -322,6 +322,7 @@ struct AppState {
     alert_events: tokio::sync::broadcast::Sender<agent::AlertUpload>,
     update_state: Arc<Mutex<AgentUpdateState>>,
     update_events: tokio::sync::broadcast::Sender<()>,
+    tls_enabled: bool,
 }
 
 struct AgentRecord {
@@ -3711,13 +3712,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
     let tls_acceptor = load_tls_acceptor()?;
-    let scheme = if tls_acceptor.is_some() {
-        "https"
-    } else {
-        "http"
-    };
-    let raw_http_addr =
-        env::var("REMOTEWEBVIEW_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:5001".into());
+    let tls_enabled = tls_acceptor.is_some();
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let raw_http_addr = env::var("REMOTEWEBVIEW_HTTP_ADDR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if let Ok(tls_port) = env::var("REMOTEWEBVIEW_TLS_PORT") {
+                let p = tls_port.trim();
+                if !p.is_empty() {
+                    return format!("0.0.0.0:{p}");
+                }
+            }
+            if tls_enabled {
+                return "0.0.0.0:8443".into();
+            }
+            if let Ok(port) = env::var("PORT") {
+                let p = port.trim();
+                if !p.is_empty() {
+                    return format!("0.0.0.0:{p}");
+                }
+            }
+            "127.0.0.1:5001".into()
+        });
     let bind_addrs = resolve_bind_addrs(&raw_http_addr)?;
     let primary_http_addr = bind_addrs[0];
     let client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
@@ -3865,6 +3883,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alert_events: tokio::sync::broadcast::channel(256).0,
         update_state: Arc::new(Mutex::new(AgentUpdateState::default())),
         update_events: tokio::sync::broadcast::channel(256).0,
+        tls_enabled,
     };
     let maintenance_state = state.clone();
     tokio::spawn(async move {
@@ -3947,10 +3966,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let actual_http = listeners[0].local_addr()?;
     let actual_url = format!("{scheme}://{actual_http}/");
+    let commit = option_env!("RELAY_GIT_COMMIT").unwrap_or("unknown");
     info!(
         http = %actual_http,
         scheme = %scheme,
         grpc = %actual_url,
+        commit = %commit,
         client_cache,
         server_cache,
         "Rust relay listening"
@@ -3965,8 +3986,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
+    info!("Rust relay shutting down");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn resolve_bind_addrs(raw: &str) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error>> {
@@ -3984,6 +4023,14 @@ fn resolve_bind_addrs(raw: &str) -> Result<Vec<SocketAddr>, Box<dyn std::error::
     Ok(vec![trimmed.parse::<SocketAddr>()?])
 }
 
+fn normalize_pem_env(pem: String) -> Vec<u8> {
+    if pem.contains("\\n") && !pem.contains('\n') {
+        pem.replace("\\n", "\n").into_bytes()
+    } else {
+        pem.into_bytes()
+    }
+}
+
 fn load_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std::error::Error>> {
     let cert_bytes = if let Ok(path) = env::var("REMOTEWEBVIEW_TLS_CERT_PATH") {
         let path = path.trim();
@@ -3996,7 +4043,7 @@ fn load_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std:
         if pem.trim().is_empty() {
             None
         } else {
-            Some(pem.into_bytes())
+            Some(normalize_pem_env(pem))
         }
     } else {
         None
@@ -4009,7 +4056,7 @@ fn load_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std:
     let key_bytes = if let Ok(path) = env::var("REMOTEWEBVIEW_TLS_KEY_PATH") {
         std::fs::read(path.trim())?
     } else if let Ok(pem) = env::var("REMOTEWEBVIEW_TLS_KEY_PEM") {
-        pem.into_bytes()
+        normalize_pem_env(pem)
     } else {
         return Err("REMOTEWEBVIEW_TLS_KEY_PATH or REMOTEWEBVIEW_TLS_KEY_PEM is required when TLS cert is set".into());
     };
@@ -4427,10 +4474,11 @@ async fn start_app(
     let mut response = redirect(&root_redirect(&id, &query));
     if owner_request && !session.owner_key.is_empty() {
         let token = session.owner_token.read().await.clone();
-        let secure = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+        let secure = state.tls_enabled
+            || headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("https"));
         let suffix = if secure { "; Secure" } else { "" };
         if let Ok(cookie) = HeaderValue::from_str(&format!(
             "rbwv-owner-{id}={token}; Path=/; SameSite=Strict{suffix}"

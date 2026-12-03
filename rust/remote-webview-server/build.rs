@@ -16,5 +16,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     println!("cargo:rerun-if-changed=../../src/Protos/webview.proto");
     println!("cargo:rerun-if-changed=../../src/Protos/agent.proto");
+    println!("cargo:rerun-if-env-changed=RAILWAY_GIT_COMMIT_SHA");
+    let commit = std::env::var("RAILWAY_GIT_COMMIT_SHA")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=RELAY_GIT_COMMIT={commit}");
     Ok(())
 }

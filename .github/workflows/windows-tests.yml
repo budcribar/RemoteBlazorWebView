@@ -155,7 +155,7 @@ jobs:
         if: always() && steps.build.outcome == 'success'
         uses: ./.github/actions/windows-test-publish
         with:
-          relay: ${{ inputs.relay == 'rust' && 'rust' || inputs.relay == 'dotnet' && 'dotnet' || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
+          relay: ${{ inputs.relay == 'rust' && 'rust' || inputs.relay == 'dotnet' && 'dotnet' || vars.RELAY_IMPLEMENTATION == 'rust' && 'rust' || vars.RELAY_IMPLEMENTATION == 'dotnet' && 'dotnet' || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
 
       # Client.exe is copied into the test output by the FileSyncServer.Tests
       # build. These classes drive that client and the
@@ -163,7 +163,7 @@ jobs:
       - name: Test FileSyncServer headless
         if: always() && steps.publish.outcome == 'success'
         env:
-          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
+          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && (vars.RELAY_IMPLEMENTATION == 'rust' || (vars.RELAY_IMPLEMENTATION != 'dotnet' && github.ref_name == 'codex/rust-server')))) && 'true' || '' }}
         run: |
           $props = $env:TEST_PROPS.Split(' ')
           $filter = ($env:HEADLESS_CLASSES.Split(' ') | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
@@ -221,7 +221,7 @@ jobs:
         uses: ./.github/actions/windows-test-publish
         with:
           tutorial: "true"
-          relay: ${{ inputs.relay == 'rust' && 'rust' || inputs.relay == 'dotnet' && 'dotnet' || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
+          relay: ${{ inputs.relay == 'rust' && 'rust' || inputs.relay == 'dotnet' && 'dotnet' || vars.RELAY_IMPLEMENTATION == 'rust' && 'rust' || vars.RELAY_IMPLEMENTATION == 'dotnet' && 'dotnet' || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
 
       # Each shard starts on a fresh runner, so its first test used to be the
       # runner's first Edge start and the first start of a tutorial build
@@ -263,7 +263,7 @@ jobs:
       - name: Test FileSyncServer desktop and tutorial (${{ matrix.shard }})
         timeout-minutes: 50
         env:
-          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
+          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && (vars.RELAY_IMPLEMENTATION == 'rust' || (vars.RELAY_IMPLEMENTATION != 'dotnet' && github.ref_name == 'codex/rust-server')))) && 'true' || '' }}
           SHARD: ${{ matrix.shard }}
           SHARD_CLASSES: ${{ matrix.classes }}
           # Every class a named shard runs. Keep in step with the matrix above.

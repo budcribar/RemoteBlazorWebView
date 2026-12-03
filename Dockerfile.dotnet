@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Fallback .NET 11 Native AOT Dockerfile for Railway TCP proxy (Kestrel TLS + HTTP/2 on 8443).
+# To fall back to .NET on Railway, set dockerfilePath to "Dockerfile.dotnet" in railway.json
+# or Railway service settings.
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY global.json Directory.Build.props ./
+COPY icons/ icons/
+COPY README.md ./
+COPY src/Protos/ src/Protos/
+COPY src/RemoteWebViewService.Lib/ src/RemoteWebViewService.Lib/
+COPY src/RemoteWebViewService.RemoteTicket/ src/RemoteWebViewService.RemoteTicket/
+COPY src/RemoteWebViewService/ src/RemoteWebViewService/
+RUN dotnet restore src/RemoteWebViewService/RemoteWebViewService.csproj -r linux-x64 -p:RelayAot=true
+COPY global.json .gi[t] /gitstamp/
+ARG RAILWAY_GIT_COMMIT_SHA=""
+RUN sha="$RAILWAY_GIT_COMMIT_SHA"; \
+    if [ -z "$sha" ] && [ -f /gitstamp/HEAD ]; then \
+      head="$(cat /gitstamp/HEAD)"; \
+      case "$head" in \
+        "ref: "*) ref="${head#ref: }"; \
+          if [ -f "/gitstamp/$ref" ]; then sha="$(cat "/gitstamp/$ref")"; \
+          elif [ -f /gitstamp/packed-refs ]; then sha="$(grep " $ref\$" /gitstamp/packed-refs | cut -d' ' -f1)"; fi ;; \
+        *) sha="$head" ;; \
+      esac; \
+    fi; \
+    echo "Relay commit: ${sha:-unknown}"; \
+    dotnet publish src/RemoteWebViewService/RemoteWebViewService.csproj \
+      -c Release -r linux-x64 --self-contained true --no-restore -p:RelayAot=true \
+      -p:PackAsTool=false -p:GeneratePackageOnBuild=false \
+      -p:SourceRevisionId="$sha" \
+      -o /app
+
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute-chiseled-extra AS runtime
+WORKDIR /app
+COPY --from=build /app/RemoteWebViewService ./
+ENV ASPNETCORE_ENVIRONMENT=Production \
+    REMOTEWEBVIEW_TLS_PORT=8443 \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1
+EXPOSE 8443
+USER $APP_UID
+ENTRYPOINT ["./RemoteWebViewService"]

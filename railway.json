@@ -3,7 +3,14 @@
   "build": {
     "builder": "DOCKERFILE",
     "dockerfilePath": "Dockerfile",
-    "watchPatterns": ["src/RemoteWebViewService/**", "src/RemoteWebViewService.Lib/**", "src/RemoteWebViewService.RemoteTicket/**", "src/Protos/**", "Dockerfile", "railway.json"]
+    "watchPatterns": [
+      "rust/remote-webview-server/**",
+      "src/Protos/**",
+      "src/RemoteWebViewService.Lib/VoiceClient.js",
+      "Dockerfile",
+      "Dockerfile.dotnet",
+      "railway.json"
+    ]
   },
   "deploy": {
     "restartPolicyType": "ON_FAILURE",
