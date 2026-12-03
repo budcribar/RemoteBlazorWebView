@@ -65,6 +65,7 @@ type AgentHubOutbound = Pin<Box<dyn Stream<Item = Result<agent::HubCommand, Stat
 type AgentListOutbound = Pin<Box<dyn Stream<Item = Result<agent::AgentList, Status>> + Send>>;
 type LaunchOutbound = Pin<Box<dyn Stream<Item = Result<agent::LaunchProgress, Status>> + Send>>;
 type UpdateOutbound = Pin<Box<dyn Stream<Item = Result<agent::UpdateRpcdProgress, Status>> + Send>>;
+type UninstallOutbound = Pin<Box<dyn Stream<Item = Result<agent::UninstallRpcdProgress, Status>> + Send>>;
 type MetricsOutbound = Pin<Box<dyn Stream<Item = Result<agent::MetricsUpload, Status>> + Send>>;
 type AlertsOutbound = Pin<Box<dyn Stream<Item = Result<agent::AlertUpload, Status>> + Send>>;
 
@@ -325,6 +326,8 @@ struct AppState {
     alert_events: tokio::sync::broadcast::Sender<agent::AlertUpload>,
     update_state: Arc<Mutex<AgentUpdateState>>,
     update_events: tokio::sync::broadcast::Sender<()>,
+    uninstall_state: Arc<Mutex<AgentUninstallState>>,
+    uninstall_events: tokio::sync::broadcast::Sender<()>,
     tls_enabled: bool,
 }
 
@@ -359,6 +362,25 @@ struct AgentUpdateState {
     latest_by_machine: HashMap<String, String>,
     latest_status_by_machine: HashMap<String, agent::UpdateRpcdProgress>,
     pending: HashMap<String, PendingUpdateAck>,
+}
+
+struct AgentUninstall {
+    machine_id: String,
+    progress: agent::UninstallRpcdProgress,
+    updated: SystemTime,
+}
+
+struct PendingUninstallAck {
+    ignore_request_id: Option<String>,
+    sender: oneshot::Sender<agent::UninstallRpcdProgress>,
+}
+
+#[derive(Default)]
+struct AgentUninstallState {
+    uninstalls: HashMap<String, AgentUninstall>,
+    latest_by_machine: HashMap<String, String>,
+    latest_status_by_machine: HashMap<String, agent::UninstallRpcdProgress>,
+    pending: HashMap<String, PendingUninstallAck>,
 }
 
 struct AgentHubService {
@@ -824,6 +846,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     type WatchAgentsStream = AgentListOutbound;
     type WatchLaunchStream = LaunchOutbound;
     type WatchUpdateRpcdStream = UpdateOutbound;
+    type WatchUninstallRpcdStream = UninstallOutbound;
     type WatchMetricsStream = MetricsOutbound;
     type WatchAlertsStream = AlertsOutbound;
 
@@ -1500,6 +1523,286 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             },
         }))
     }
+
+    async fn uninstall_rpcd(
+        &self,
+        request: Request<agent::UninstallRpcdAdminRequest>,
+    ) -> Result<GrpcResponse<agent::UninstallRpcdProgress>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let admin_key_valid = access.admin_key_valid;
+        if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
+        {
+            return Err(Status::failed_precondition(
+                "RPCD uninstalls need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
+            ));
+        }
+        if !admin_key_valid {
+            return Err(Status::permission_denied("Admin key required"));
+        }
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let (machine_id, machine_name, online, command_tx, ignore_request_id) = {
+            let agents = self.state.agents.read().await;
+            let Some(record) = agents.get(&request.machine_id) else {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            };
+            (
+                record.info.machine_id.clone(),
+                record.info.machine_name.clone(),
+                record.info.online,
+                record.commands.clone(),
+                self.state
+                    .uninstall_state
+                    .lock()
+                    .await
+                    .latest_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned(),
+            )
+        };
+        if !online {
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        {
+            let mut uninstalls = self.state.uninstall_state.lock().await;
+            if uninstalls.pending.contains_key(&machine_id) {
+                return Ok(GrpcResponse::new(agent::UninstallRpcdProgress {
+                    stage: "refused".into(),
+                    terminal: true,
+                    detail: "An RPCD uninstall is already in progress.".into(),
+                    error: "An RPCD uninstall is already in progress.".into(),
+                    remove_app: request.remove_app,
+                    remove_agent: request.remove_agent,
+                    remove_saved_state: request.remove_saved_state,
+                    ..Default::default()
+                }));
+            }
+            uninstalls.pending.insert(
+                machine_id.clone(),
+                PendingUninstallAck {
+                    ignore_request_id,
+                    sender: ack_tx,
+                },
+            );
+        }
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::UninstallRpcd(
+                agent::UninstallRpcdCommand {
+                    request_id: Uuid::new_v4().to_string(),
+                    remove_app: request.remove_app,
+                    remove_agent: request.remove_agent,
+                    remove_saved_state: request.remove_saved_state,
+                    approved: request.approved,
+                    approved_by: request.approved_by.trim().into(),
+                },
+            )),
+        };
+        if command_tx.try_send(command).is_err() {
+            self.state
+                .uninstall_state
+                .lock()
+                .await
+                .pending
+                .remove(&machine_id);
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        match tokio::time::timeout(Duration::from_secs(12), ack_rx).await {
+            Ok(Ok(progress)) => Ok(GrpcResponse::new(progress)),
+            Ok(Err(_)) | Err(_) => {
+                self.state
+                    .uninstall_state
+                    .lock()
+                    .await
+                    .pending
+                    .remove(&machine_id);
+                tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD uninstall command was not acknowledged");
+                Err(Status::failed_precondition(
+                    "This agent cannot run remote RPCD uninstalls.",
+                ))
+            }
+        }
+    }
+
+    async fn watch_uninstall_rpcd(
+        &self,
+        request: Request<agent::UninstallRpcdWatchRequest>,
+    ) -> Result<GrpcResponse<Self::WatchUninstallRpcdStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let request = request.into_inner();
+        let requested_id = request.request_id.trim().to_owned();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let (machine_id, online, command_tx, initial, terminal) = {
+            let agents = self.state.agents.read().await;
+            let Some(record) = agents.get(&request.machine_id) else {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            };
+            let uninstalls = self.state.uninstall_state.lock().await;
+            let id = if requested_id.is_empty() {
+                uninstalls
+                    .latest_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                requested_id.clone()
+            };
+            if !id.is_empty()
+                && uninstalls.uninstalls.get(&id).is_some_and(|u| {
+                    !u.machine_id.eq_ignore_ascii_case(&record.info.machine_id)
+                })
+            {
+                return Err(Status::not_found(
+                    "That computer isn't registered with the relay",
+                ));
+            }
+            let initial = if id.is_empty() {
+                uninstalls
+                    .latest_status_by_machine
+                    .get(&record.info.machine_id)
+                    .cloned()
+            } else {
+                uninstalls.uninstalls.get(&id).map(|u| u.progress.clone())
+            };
+            let terminal = initial.as_ref().is_some_and(uninstall_is_terminal);
+            (
+                record.info.machine_id.clone(),
+                record.info.online,
+                record.commands.clone(),
+                initial,
+                terminal,
+            )
+        };
+        if !online && initial.is_none() {
+            return Err(Status::failed_precondition("That computer is offline"));
+        }
+        if online {
+            let _ = command_tx.try_send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::UninstallRpcdStatus(
+                    agent::UninstallRpcdStatusCommand {
+                        request_id: requested_id.clone(),
+                    },
+                )),
+            });
+        }
+        let events = self.state.uninstall_events.subscribe();
+        let state = self.state.clone();
+        let (tx, rx) = mpsc::channel(16);
+        let id = if requested_id.is_empty() {
+            self.state
+                .uninstall_state
+                .lock()
+                .await
+                .latest_by_machine
+                .get(&machine_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            requested_id
+        };
+        tokio::spawn(async move {
+            let mut events = events;
+            let mut last_sent: Option<agent::UninstallRpcdProgress> = None;
+            if let Some(progress) = initial {
+                last_sent = Some(progress.clone());
+                if tx.send(Ok(progress)).await.is_err() || terminal {
+                    return;
+                }
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = events.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                let uninstalls = state.uninstall_state.lock().await;
+                let progress = if id.is_empty() {
+                    uninstalls.latest_status_by_machine.get(&machine_id).cloned()
+                } else {
+                    uninstalls.uninstalls.get(&id).map(|u| u.progress.clone())
+                };
+                drop(uninstalls);
+                let Some(progress) =
+                    progress.filter(|progress| last_sent.as_ref() != Some(progress))
+                else {
+                    continue;
+                };
+                last_sent = Some(progress.clone());
+                if tx.send(Ok(progress.clone())).await.is_err()
+                    || uninstall_is_terminal(&progress)
+                {
+                    break;
+                }
+            }
+        });
+        Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn cancel_uninstall_rpcd(
+        &self,
+        request: Request<agent::UninstallRpcdWatchRequest>,
+    ) -> Result<GrpcResponse<agent::CancelUninstallRpcdResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        if request.machine_id.trim().is_empty() {
+            return Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
+                error: "No computer was chosen".into(),
+                ..Default::default()
+            }));
+        }
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let command_tx = self
+            .state
+            .agents
+            .read()
+            .await
+            .get(&request.machine_id)
+            .map(|record| record.commands.clone());
+        let Some(command_tx) = command_tx else {
+            return Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
+                error: "That computer isn't registered with the relay".into(),
+                ..Default::default()
+            }));
+        };
+        let sent = command_tx
+            .try_send(agent::HubCommand {
+                body: Some(agent::hub_command::Body::CancelUninstallRpcd(
+                    agent::CancelUninstallRpcdCommand {
+                        request_id: request.request_id.trim().into(),
+                    },
+                )),
+            })
+            .is_ok();
+        Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
+            sent,
+            error: if sent {
+                String::new()
+            } else {
+                "That computer is offline".into()
+            },
+        }))
+    }
     async fn watch_metrics(
         &self,
         request: Request<()>,
@@ -1799,6 +2102,14 @@ fn update_is_terminal(progress: &agent::UpdateRpcdProgress) -> bool {
         )
 }
 
+fn uninstall_is_terminal(progress: &agent::UninstallRpcdProgress) -> bool {
+    progress.terminal
+        || matches!(
+            progress.stage.as_str(),
+            "refused" | "succeeded" | "failed" | "cancelled"
+        )
+}
+
 async fn sweep_agent_state(state: AppState) {
     let now = SystemTime::now();
     let mut agents_changed = false;
@@ -1856,6 +2167,25 @@ async fn sweep_agent_state(state: AppState) {
             if updates.latest_by_machine.get(&machine_id) == Some(&request_id) {
                 updates.latest_by_machine.remove(&machine_id);
                 updates.latest_status_by_machine.remove(&machine_id);
+            }
+        }
+    }
+    {
+        let mut uninstalls = state.uninstall_state.lock().await;
+        let expired = uninstalls
+            .uninstalls
+            .iter()
+            .filter(|(_, u)| {
+                now.duration_since(u.updated).unwrap_or_default()
+                    >= Duration::from_secs(24 * 60 * 60)
+            })
+            .map(|(request_id, u)| (request_id.clone(), u.machine_id.clone()))
+            .collect::<Vec<_>>();
+        for (request_id, machine_id) in expired {
+            uninstalls.uninstalls.remove(&request_id);
+            if uninstalls.latest_by_machine.get(&machine_id) == Some(&request_id) {
+                uninstalls.latest_by_machine.remove(&machine_id);
+                uninstalls.latest_status_by_machine.remove(&machine_id);
             }
         }
     }
@@ -1937,6 +2267,83 @@ async fn record_update_progress(
     }
     drop(updates);
     let _ = state.update_events.send(());
+}
+
+async fn record_uninstall_progress(
+    state: &AppState,
+    machine_id: &str,
+    progress: agent::UninstallRpcdProgress,
+) {
+    let now = SystemTime::now();
+    let mut uninstalls = state.uninstall_state.lock().await;
+    let expired = uninstalls
+        .uninstalls
+        .iter()
+        .filter(|(_, u)| {
+            now.duration_since(u.updated).unwrap_or_default() >= Duration::from_secs(24 * 60 * 60)
+        })
+        .map(|(request_id, u)| (request_id.clone(), u.machine_id.clone()))
+        .collect::<Vec<_>>();
+    for (request_id, expired_machine_id) in expired {
+        uninstalls.uninstalls.remove(&request_id);
+        if uninstalls.latest_by_machine.get(&expired_machine_id) == Some(&request_id) {
+            uninstalls.latest_by_machine.remove(&expired_machine_id);
+            uninstalls.latest_status_by_machine.remove(&expired_machine_id);
+        }
+    }
+    if progress.request_id.is_empty() {
+        uninstalls
+            .latest_status_by_machine
+            .insert(machine_id.to_owned(), progress);
+        drop(uninstalls);
+        let _ = state.uninstall_events.send(());
+        return;
+    }
+    if let Some(existing) = uninstalls.uninstalls.get(&progress.request_id) {
+        if !existing.machine_id.eq_ignore_ascii_case(machine_id)
+            || uninstall_is_terminal(&existing.progress)
+        {
+            return;
+        }
+    }
+    let latest_id = uninstalls.latest_by_machine.get(machine_id).cloned();
+    let first_snapshot = uninstalls
+        .uninstalls
+        .get(&progress.request_id)
+        .is_none_or(|existing| existing.progress.stage.is_empty());
+    let makes_latest = first_snapshot
+        || latest_id
+            .as_deref()
+            .is_none_or(|latest| latest.eq_ignore_ascii_case(&progress.request_id));
+    let snapshot = progress.clone();
+    uninstalls.uninstalls.insert(
+        progress.request_id.clone(),
+        AgentUninstall {
+            machine_id: machine_id.to_owned(),
+            progress: progress.clone(),
+            updated: now,
+        },
+    );
+    if makes_latest {
+        uninstalls
+            .latest_by_machine
+            .insert(machine_id.to_owned(), progress.request_id.clone());
+        uninstalls
+            .latest_status_by_machine
+            .insert(machine_id.to_owned(), snapshot.clone());
+    }
+    if !progress.stage.eq_ignore_ascii_case("idle") {
+        let pending = uninstalls.pending.get(machine_id).is_some_and(|pending| {
+            pending.ignore_request_id.as_deref() != Some(progress.request_id.as_str())
+        });
+        if pending {
+            if let Some(pending) = uninstalls.pending.remove(machine_id) {
+                let _ = pending.sender.send(snapshot);
+            }
+        }
+    }
+    drop(uninstalls);
+    let _ = state.uninstall_events.send(());
 }
 
 #[tonic::async_trait]
@@ -2145,6 +2552,15 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                 }
                                 Some(agent::agent_message::Body::UpdateRpcd(progress)) => {
                                     record_update_progress(&state, &machine_id, progress).await;
+                                    if let Some(record) = state.agents.write().await.get_mut(&machine_id) {
+                                        if record.connection_id == id {
+                                            record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                        }
+                                    }
+                                    let _ = state.agent_events.send(());
+                                }
+                                Some(agent::agent_message::Body::UninstallRpcd(progress)) => {
+                                    record_uninstall_progress(&state, &machine_id, progress).await;
                                     if let Some(record) = state.agents.write().await.get_mut(&machine_id) {
                                         if record.connection_id == id {
                                             record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
@@ -3980,6 +4396,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alert_events: tokio::sync::broadcast::channel(256).0,
         update_state: Arc::new(Mutex::new(AgentUpdateState::default())),
         update_events: tokio::sync::broadcast::channel(256).0,
+        uninstall_state: Arc::new(Mutex::new(AgentUninstallState::default())),
+        uninstall_events: tokio::sync::broadcast::channel(256).0,
         tls_enabled,
     };
     let maintenance_state = state.clone();
