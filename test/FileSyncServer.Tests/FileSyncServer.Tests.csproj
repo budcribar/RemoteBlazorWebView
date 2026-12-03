@@ -116,7 +116,7 @@
 			Outputs="$(FilePocClientPublishDir)Client.exe">
 		<MSBuild Projects="$(FilePocClientProject)"
 				 Targets="Restore"
-				 Properties="Configuration=Release;RuntimeIdentifier=win-x64;EnableWindowsTargeting=true;Platform=x64;GeneratePackageOnBuild=false" />
+				 Properties="Configuration=Release;RuntimeIdentifier=win-x64;SelfContained=true;PublishSingleFile=true;EnableWindowsTargeting=true;Platform=x64;GeneratePackageOnBuild=false" />
 		<MSBuild Projects="$(FilePocClientProject)"
 				 Targets="Publish"
 				 Properties="Configuration=Release;RuntimeIdentifier=win-x64;SelfContained=true;PublishSingleFile=true;PublishDir=$(FilePocClientPublishDir);EnableWindowsTargeting=true;Platform=x64;GeneratePackageOnBuild=false" />
