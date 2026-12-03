@@ -6,6 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY icons/ icons/
 COPY src/Protos/ src/Protos/
 COPY src/RemoteWebViewService.Lib/VoiceClient.js src/RemoteWebViewService.Lib/VoiceClient.js
 COPY rust/remote-webview-server/ rust/remote-webview-server/

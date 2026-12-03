@@ -19,7 +19,7 @@ percent-encoding = "2.3.2"
 prost = "0.14.1"
 prost-types = "0.14.1"
 regex = "1.13.0"
-reqwest = { version = "0.12.24", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1.0.228", features = ["derive"] }
