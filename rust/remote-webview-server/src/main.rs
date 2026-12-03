@@ -72,6 +72,7 @@ struct BrowserClient {
     key: String,
     owner: bool,
     join_order: u64,
+    user_name: String,
 }
 
 struct Session {
@@ -90,6 +91,7 @@ struct Session {
     page_served: std::sync::atomic::AtomicBool,
     owner_token: RwLock<String>,
     enable_mirrors: bool,
+    participant_events: bool,
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
     browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
     message_history: Mutex<Vec<StringRequest>>,
@@ -398,6 +400,8 @@ struct TicketAuthorizeResponse {
 struct RemoteTicketPayload {
     oid: String,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     groups: Vec<String>,
     #[serde(default)]
     exp: i64,
@@ -484,12 +488,7 @@ fn remote_ticket_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            headers
-                .get(header::COOKIE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| cookie_value_from_string(value, "rwv-relay-ticket"))
-        })
+        .or_else(|| cookie_value(headers, "rwv-relay-ticket"))
 }
 
 fn remote_ticket_allows_session(state: &AppState, headers: &HeaderMap, group: &str) -> bool {
@@ -503,7 +502,7 @@ fn remote_ticket_allows_session(state: &AppState, headers: &HeaderMap, group: &s
         return false;
     };
     read_remote_ticket(&ticket, secret)
-        .is_some_and(|payload| payload.groups.iter().any(|allowed| allowed == group))
+        .is_some_and(|payload| payload.groups.iter().any(|allowed| allowed == group || allowed == "*"))
 }
 
 async fn browser_call_allowed(
@@ -523,13 +522,9 @@ async fn browser_call_allowed(
             return true;
         }
     }
-    if let Some(cookie_header) = metadata.get("cookie").and_then(|value| value.to_str().ok()) {
-        let cookie = cookie_value_from_string(cookie_header, &format!("rbwv-owner-{}", session.id));
+    if let Some(cookie) = cookie_value_from_metadata(metadata, &format!("rbwv-owner-{}", session.id)) {
         let expected = session.owner_token.read().await;
-        if cookie
-            .as_deref()
-            .is_some_and(|value| constant_time_eq(expected.as_bytes(), value.as_bytes()))
-        {
+        if !expected.is_empty() && constant_time_eq(expected.as_bytes(), cookie.as_bytes()) {
             return true;
         }
     }
@@ -556,7 +551,10 @@ async fn browser_call_allowed(
     else {
         return false;
     };
-    payload.groups.iter().any(|group| group == &session.group)
+    payload
+        .groups
+        .iter()
+        .any(|group| group == &session.group || group == "*")
 }
 
 fn remote_ticket_is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
@@ -755,6 +753,17 @@ fn cookie_value_from_string(cookie_header: &str, name: &str) -> Option<String> {
     })
 }
 
+fn cookie_value_from_metadata(
+    metadata: &tonic::metadata::MetadataMap,
+    name: &str,
+) -> Option<String> {
+    metadata
+        .get_all("cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookies| cookie_value_from_string(cookies, name))
+}
+
 fn remote_ticket_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
     metadata
         .get("x-relay-ticket")
@@ -762,12 +771,7 @@ fn remote_ticket_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Optio
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            metadata
-                .get("cookie")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| cookie_value_from_string(value, "rwv-relay-ticket"))
-        })
+        .or_else(|| cookie_value_from_metadata(metadata, "rwv-relay-ticket"))
 }
 
 async fn agent_list_snapshot(state: &AppState, group_scope: Option<&str>) -> agent::AgentList {
@@ -2505,6 +2509,7 @@ impl WebViewIpc for WebViewService {
             owner_page_served: std::sync::atomic::AtomicBool::new(false),
             page_served: std::sync::atomic::AtomicBool::new(false),
             enable_mirrors: request.enable_mirrors,
+            participant_events: request.participant_events,
             create_tx: tx.clone(),
             browser_messages,
             message_history: Mutex::new(Vec::new()),
@@ -2786,6 +2791,15 @@ impl BrowserIpc for BrowserService {
         if request.client_id.trim().is_empty() {
             return Err(Status::invalid_argument("ClientId cannot be empty"));
         }
+        let signed_in_name = remote_ticket_from_metadata(&metadata)
+            .and_then(|ticket| {
+                self.state
+                    .ticket_secret
+                    .as_deref()
+                    .and_then(|secret| read_remote_ticket(&ticket, secret))
+            })
+            .map(|payload| payload.name)
+            .unwrap_or_default();
         {
             let mut clients = session.clients.lock().await;
             if clients
@@ -2796,7 +2810,7 @@ impl BrowserIpc for BrowserService {
                     "ClientId is already connected with another key",
                 ));
             }
-            clients
+            let entry = clients
                 .entry(request.client_id.clone())
                 .or_insert_with(|| BrowserClient {
                     key: request.client_key.clone(),
@@ -2804,7 +2818,11 @@ impl BrowserIpc for BrowserService {
                     join_order: session
                         .next_join_order
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    user_name: signed_in_name.clone(),
                 });
+            if entry.user_name.is_empty() && !signed_in_name.is_empty() {
+                entry.user_name = signed_in_name;
+            }
         }
         let is_owner = request.is_owner
             && (session.owner_key.is_empty() || {
@@ -2967,6 +2985,7 @@ impl BrowserIpc for BrowserService {
                         join_order: session
                             .next_join_order
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        user_name: String::new(),
                     });
                 drop(clients);
                 *session.primary_client_id.write().await = request.client_id.clone();
@@ -3067,6 +3086,12 @@ impl BrowserIpc for BrowserService {
         )
         .await
         {
+            warn!(
+                id = %request.id,
+                requester = %request.client_id,
+                target = %request.target,
+                "SetPrimary refused: not authorized for this session"
+            );
             return Ok(GrpcResponse::new(()));
         }
         let valid = session
@@ -3086,7 +3111,27 @@ impl BrowserIpc for BrowserService {
                     && current == owner
                     && !owner.is_empty()));
         let target_connected = session.clients.lock().await.contains_key(&request.target);
-        if allowed && target_connected && request.target != current {
+        if !allowed {
+            info!(
+                id = %request.id,
+                requester = %request.client_id,
+                target = %request.target,
+                current = %current,
+                owner = %owner,
+                valid = valid,
+                "SetPrimary denied"
+            );
+            return Ok(GrpcResponse::new(()));
+        }
+        if !target_connected {
+            info!(
+                id = %request.id,
+                target = %request.target,
+                "SetPrimary target not attached"
+            );
+            return Ok(GrpcResponse::new(()));
+        }
+        if request.target != current {
             let _control = session.control_change.lock().await;
             let current = session.primary_client_id.read().await.clone();
             let owner = session.owner_client_id.read().await.clone();
@@ -3109,6 +3154,12 @@ impl BrowserIpc for BrowserService {
                 };
                 set_primary(&session, &request.target).await;
                 broadcast_participants(&session).await;
+                info!(
+                    id = %request.id,
+                    requester = %request.client_id,
+                    target = %request.target,
+                    "SetPrimary transferred control"
+                );
             }
         }
         Ok(GrpcResponse::new(()))
@@ -3211,7 +3262,7 @@ async fn broadcast_participants(session: &Session) {
                 "id": id,
                 "owner": client.owner || id == &owner,
                 "primary": id == &primary,
-                "name": ""
+                "name": client.user_name
             });
             if id == &lent_by && !lent_by.is_empty() && primary == owner {
                 participant["lender"] = serde_json::json!(true);
@@ -3219,14 +3270,22 @@ async fn broadcast_participants(session: &Session) {
             participant
         })
         .collect::<Vec<_>>();
+    drop(clients);
     let roster = format!(
         "participants:{}",
         serde_json::to_string(&participants).unwrap_or_else(|_| "[]".into())
     );
     let _ = session.browser_messages.send(StringRequest {
         id: session.id.clone(),
-        request: roster,
+        request: roster.clone(),
     });
+    if session.participant_events {
+        let _ = session.create_tx.try_send(Ok(WebMessageResponse {
+            response: roster,
+            url: String::new(),
+            cookies: String::new(),
+        }));
+    }
 }
 
 async fn broadcast_primary_changed(session: &Session, target: &str) {
@@ -4891,11 +4950,11 @@ async fn mirror_page(
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    cookies.split(';').find_map(|pair| {
-        let (key, value) = pair.trim().split_once('=')?;
-        (key == name).then(|| value.to_string())
-    })
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookies| cookie_value_from_string(cookies, name))
 }
 
 fn root_redirect(id: &str, query: &HashMap<String, String>) -> String {
