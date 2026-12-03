@@ -93,6 +93,7 @@ struct Session {
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
     browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
     message_history: Mutex<Vec<StringRequest>>,
+    latest_scroll: Mutex<Option<StringRequest>>,
     clients: Mutex<HashMap<String, BrowserClient>>,
     next_join_order: std::sync::atomic::AtomicU64,
     owner_client_id: RwLock<String>,
@@ -2494,6 +2495,7 @@ impl WebViewIpc for WebViewService {
             create_tx: tx.clone(),
             browser_messages,
             message_history: Mutex::new(Vec::new()),
+            latest_scroll: Mutex::new(None),
             clients: Mutex::new(HashMap::new()),
             next_join_order: std::sync::atomic::AtomicU64::new(1),
             owner_client_id: RwLock::new(String::new()),
@@ -2804,7 +2806,11 @@ impl BrowserIpc for BrowserService {
         }
         let (history, mut messages) = {
             let history = session.message_history.lock().await;
-            (history.clone(), session.browser_messages.subscribe())
+            let mut snapshot = history.clone();
+            if let Some(scroll) = session.latest_scroll.lock().await.clone() {
+                snapshot.push(scroll);
+            }
+            (snapshot, session.browser_messages.subscribe())
         };
         let mut closed_rx = session.closed_tx.subscribe();
         {
@@ -2993,23 +2999,34 @@ impl BrowserIpc for BrowserService {
         let id = request.id.clone();
         let mut next = Some(request);
         while let Some(mut message) = next {
-            if message.message == "connected:" {
-                message.message = format!("connected:{remote_ip}|");
-            }
-            if session
-                .create_tx
-                .send(Ok(WebMessageResponse {
-                    response: message.message,
-                    url: message.url,
-                    cookies: message.cookies,
-                }))
-                .await
-                .is_err()
-            {
-                return Ok(GrpcResponse::new(SendMessageResponse {
-                    id,
-                    success: false,
-                }));
+            if message.message.starts_with("mirror-scroll:") {
+                let scroll = StringRequest {
+                    id: id.clone(),
+                    request: message.message,
+                };
+                if session.enable_mirrors {
+                    *session.latest_scroll.lock().await = Some(scroll.clone());
+                }
+                let _ = session.browser_messages.send(scroll);
+            } else {
+                if message.message == "connected:" {
+                    message.message = format!("connected:{remote_ip}|");
+                }
+                if session
+                    .create_tx
+                    .send(Ok(WebMessageResponse {
+                        response: message.message,
+                        url: message.url,
+                        cookies: message.cookies,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(GrpcResponse::new(SendMessageResponse {
+                        id,
+                        success: false,
+                    }));
+                }
             }
             sequence.0 = sequence.0.wrapping_add(1);
             let next_sequence = sequence.0;
