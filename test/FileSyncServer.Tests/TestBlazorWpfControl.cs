@@ -184,7 +184,7 @@ namespace FileSyncServer.Tests
                     webView.Id = Guid.NewGuid();
                     webView.ServerUri = Utilities.HttpServerUri;
                     webView.HostPage = @"wwwroot\index.html";
-                    webView.GrpcBaseUri = Utilities.GrpcServerUri;
+                    webView.GrpcBaseUri = new Uri($"{Utilities.HttpServerUri.Scheme}://{Utilities.HttpServerUri.Host}:{Utilities.HttpServerUri.Port + 1}");
                 });
             });
 
