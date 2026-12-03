@@ -2857,6 +2857,11 @@ impl BrowserIpc for BrowserService {
         &self,
         request: Request<SendSequenceMessageRequest>,
     ) -> Result<GrpcResponse<SendMessageResponse>, Status> {
+        let remote_ip = request
+            .remote_addr()
+            .map(|addr| addr.ip().to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let metadata = request.metadata().clone();
         let request = request.into_inner();
         let session = self.state.sessions.read().await.get(&request.id).cloned();
         let Some(session) = session else {
@@ -2865,6 +2870,45 @@ impl BrowserIpc for BrowserService {
                 success: false,
             }));
         };
+        if request.is_primary && session.primary_client_id.read().await.is_empty() {
+            if request.client_id.trim().is_empty()
+                || !browser_call_allowed(&self.state, &metadata, &session, None, None, None).await
+            {
+                return Ok(GrpcResponse::new(SendMessageResponse {
+                    id: request.id,
+                    success: false,
+                }));
+            }
+            let _control = session.control_change.lock().await;
+            if session.primary_client_id.read().await.is_empty() {
+                let mut clients = session.clients.lock().await;
+                if clients
+                    .get(&request.client_id)
+                    .is_some_and(|client| client.key != request.client_key)
+                {
+                    return Ok(GrpcResponse::new(SendMessageResponse {
+                        id: request.id,
+                        success: false,
+                    }));
+                }
+                clients
+                    .entry(request.client_id.clone())
+                    .or_insert(BrowserClient {
+                        key: request.client_key.clone(),
+                        owner: false,
+                    });
+                drop(clients);
+                *session.primary_client_id.write().await = request.client_id.clone();
+                broadcast_participants(&session).await;
+            }
+        }
+        let primary = session.primary_client_id.read().await.clone();
+        if primary != request.client_id {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
+        }
         let client_valid = session
             .clients
             .lock()
@@ -2875,13 +2919,6 @@ impl BrowserIpc for BrowserService {
             return Ok(GrpcResponse::new(SendMessageResponse {
                 id: request.id,
                 success: false,
-            }));
-        }
-        let primary = session.primary_client_id.read().await.clone();
-        if primary != request.client_id {
-            return Ok(GrpcResponse::new(SendMessageResponse {
-                id: request.id,
-                success: true,
             }));
         }
         let mut sequence = session.sequence.lock().await;
@@ -2903,7 +2940,10 @@ impl BrowserIpc for BrowserService {
         }
         let id = request.id.clone();
         let mut next = Some(request);
-        while let Some(message) = next {
+        while let Some(mut message) = next {
+            if message.message == "connected:" {
+                message.message = format!("connected:{remote_ip}|");
+            }
             if session
                 .create_tx
                 .send(Ok(WebMessageResponse {
