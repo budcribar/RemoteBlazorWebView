@@ -28,7 +28,7 @@ namespace FileSyncServer.Tests
             return type.GetProperty("UrlLoadingStrategy")!.GetValue(args)!.ToString()!;
         }
 
-        [Theory]
+        [WindowsOnlyTheory]
         [MemberData(nameof(Controls))]
         public void The_apps_own_pages_and_the_session_pages_load_in_the_WebView(Type control)
         {
@@ -47,7 +47,7 @@ namespace FileSyncServer.Tests
                 Assert.True(Strategy(control, url) == "OpenInWebView", $"{url} should load in the WebView");
         }
 
-        [Theory]
+        [WindowsOnlyTheory]
         [MemberData(nameof(Controls))]
         public void Everything_else_opens_in_the_system_browser(Type control)
         {

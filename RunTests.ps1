@@ -65,14 +65,14 @@ function Invoke-RunTestsFast {
             }
         }
         $projects = @(
-            'test\StaticContentCache.Tests\StaticContentCache.Tests.csproj',
-            'test\StaticContentCache.ServiceTests\StaticContentCache.ServiceTests.csproj',
-            'test\RemoteWebView.Lifecycle.Tests\RemoteWebView.Lifecycle.Tests.csproj',
-            'test\RemoteWebView.RemoteTicket.Tests\RemoteWebView.RemoteTicket.Tests.csproj',
-            'test\RemoteBlazorWebView.SourceGenerators.Tests\RemoteBlazorWebView.SourceGenerators.Tests.csproj',
-            'test\RemoteBlazorWebView.RemoteComponents.Tests\RemoteBlazorWebView.RemoteComponents.Tests.csproj',
-            'test\StaticContentCache.EndToEnd.Tests\StaticContentCache.EndToEnd.Tests.csproj',
-            'test\FileSyncServer.Tests\FileSyncServer.Tests.csproj'
+            'test/StaticContentCache.Tests/StaticContentCache.Tests.csproj',
+            'test/StaticContentCache.ServiceTests/StaticContentCache.ServiceTests.csproj',
+            'test/RemoteWebView.Lifecycle.Tests/RemoteWebView.Lifecycle.Tests.csproj',
+            'test/RemoteWebView.RemoteTicket.Tests/RemoteWebView.RemoteTicket.Tests.csproj',
+            'test/RemoteBlazorWebView.SourceGenerators.Tests/RemoteBlazorWebView.SourceGenerators.Tests.csproj',
+            'test/RemoteBlazorWebView.RemoteComponents.Tests/RemoteBlazorWebView.RemoteComponents.Tests.csproj',
+            'test/StaticContentCache.EndToEnd.Tests/StaticContentCache.EndToEnd.Tests.csproj',
+            'test/FileSyncServer.Tests/FileSyncServer.Tests.csproj'
         )
         foreach ($project in $projects) {
             Write-Host -ForegroundColor Cyan "Fast testing $project"
@@ -92,7 +92,7 @@ try {
 
 # Set the build env to use project references instead of packages
 $env:EnvBuildMode = $Mode # Developer or Release
-. (Join-Path $PSScriptRoot 'eng\NativeToolchain.ps1')
+. (Join-Path $PSScriptRoot 'eng/NativeToolchain.ps1')
 
 Write-Host -ForegroundColor GREEN ("Build:",$Build)
 Write-Host -ForegroundColor GREEN ("NoBuild:",$NoBuild)
@@ -108,19 +108,26 @@ if ($Fast -and $Build) {
 if ($Rust) {
     $env:Rust = 'true'
     $env:DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT = '1'
-    $localCargoHome = Join-Path $PSScriptRoot '.toolchains\cargo'
-    if (Test-Path (Join-Path $localCargoHome 'bin\cargo.exe')) {
+    $localCargoHome = Join-Path $PSScriptRoot '.toolchains/cargo'
+    if (Test-Path (Join-Path $localCargoHome 'bin/cargo.exe')) {
         $env:CARGO_HOME = $localCargoHome
-        $env:RUSTUP_HOME = Join-Path $PSScriptRoot '.toolchains\rustup'
+        $env:RUSTUP_HOME = Join-Path $PSScriptRoot '.toolchains/rustup'
         $env:Path = (Join-Path $localCargoHome 'bin') + [IO.Path]::PathSeparator + $env:Path
     }
+} else {
+    Remove-Item Env:Rust -ErrorAction SilentlyContinue
 }
 if ($Fast) {
     if ($Filter) { $Filter = "($Filter)&Category!=Slow" } else { $Filter = 'Category!=Slow' }
     if ($Rust) {
+        $rustProcess = Get-Process -Name 'remote-webview-server' -ErrorAction SilentlyContinue
+        if ($rustProcess) {
+            Write-Host -ForegroundColor YELLOW "Stopping remote-webview-server"
+            Stop-Process -Name 'remote-webview-server' -Force
+        }
         Push-Location $PSScriptRoot
         try {
-            & cargo build --manifest-path rust\remote-webview-server\Cargo.toml --release
+            & cargo build --manifest-path rust/remote-webview-server/Cargo.toml --release
             if ($LASTEXITCODE -ne 0) { Write-Error "Rust relay build failed ($LASTEXITCODE)."; exit $LASTEXITCODE }
         } finally { Pop-Location }
     }
@@ -131,14 +138,15 @@ if ($Fast) {
 Write-Host -ForegroundColor GREEN ("Rust:",$Rust)
 Write-Host -ForegroundColor GREEN ("EnvBuildMode:",$env:EnvBuildMode)
 
-# Check if the process is running
-$process = Get-Process -Name RemoteWebViewService -ErrorAction SilentlyContinue
-
-if ($process) {
-    Write-Host  -ForegroundColor YELLOW "Stopping RemoteWebViewService"
-    Stop-Process -Name RemoteWebViewService -Force
-} else {
-    Write-Host -ForegroundColor GREEN "RemoteWebViewService is not running"
+# Check if the server processes are running
+foreach ($serverProc in @('RemoteWebViewService', 'remote-webview-server')) {
+    $process = Get-Process -Name $serverProc -ErrorAction SilentlyContinue
+    if ($process) {
+        Write-Host -ForegroundColor YELLOW "Stopping $serverProc"
+        Stop-Process -Name $serverProc -Force
+    } else {
+        Write-Host -ForegroundColor GREEN "$serverProc is not running"
+    }
 }
 
 # Check if visual studio is running. It will prevent remote.blazor.desktop.js from building in production mode
@@ -459,7 +467,9 @@ function Invoke-RunTestsNative {
 
 Switch-RunTestsNodeVersion
 Install-RunTestsSdkIfMissing
-Ensure-RunTestsAotPrerequisites
+if (-not $Rust) {
+    Ensure-RunTestsAotPrerequisites
+}
 
 # Get the path of the script's directory
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -493,7 +503,8 @@ if ($NoBuild) {
         '..\RemoteBlazorWebViewTutorial\RemoteBlazorWebViewTutorial\bin\publish'
     )
     if ($Rust) {
-        $needed += 'rust\remote-webview-server\target\release\remote-webview-server.exe'
+        $rustBinary = if ($env:OS -eq 'Windows_NT') { 'remote-webview-server.exe' } else { 'remote-webview-server' }
+        $needed += "rust/remote-webview-server/target/release/$rustBinary"
     } else {
         $needed += 'src\RemoteWebViewService\bin\publishNoAuth\RemoteWebViewService.exe'
     }
@@ -558,7 +569,7 @@ Invoke-RunTestsNative dotnet publish -c Release --self-contained true -r win-x64
 if ($Rust -eq $true)
 {
 	Write-Host -ForegroundColor GREEN "Build Release RemoteBlazorWebView Rust relay"
-	Invoke-RunTestsNative cargo build --manifest-path rust\remote-webview-server\Cargo.toml --release
+	Invoke-RunTestsNative cargo build --manifest-path rust/remote-webview-server/Cargo.toml --release
 	if ($LASTEXITCODE -ne 0) {
 		Write-Error "Rust relay build failed ($LASTEXITCODE)."
 		exit $LASTEXITCODE

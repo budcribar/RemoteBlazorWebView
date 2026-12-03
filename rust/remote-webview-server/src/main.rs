@@ -2835,7 +2835,7 @@ impl BrowserIpc for BrowserService {
                 && !owner.is_empty()
                 && session_for_stream.clients.lock().await.contains_key(&owner)
             {
-                *session_for_stream.primary_client_id.write().await = owner;
+                set_primary(&session_for_stream, &owner).await;
             } else if was_primary {
                 let _ = session_for_stream
                     .create_tx
@@ -3368,6 +3368,10 @@ impl ClientIpc for ClientService {
                 .state
                 .client_cache
                 .load(std::sync::atomic::Ordering::Relaxed),
+            server_cache_enabled: self
+                .state
+                .server_cache
+                .load(std::sync::atomic::Ordering::Relaxed),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             ..Default::default()
         }))
@@ -3722,6 +3726,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let grpc_web_cors = || {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers([
+                axum::http::HeaderName::from_static("grpc-status"),
+                axum::http::HeaderName::from_static("grpc-message"),
+                axum::http::HeaderName::from_static("grpc-status-details-bin"),
+            ])
+    };
+    let mut http_grpc_web_builder = tonic::service::Routes::builder();
+    http_grpc_web_builder
+        .add_service(BrowserIpcServer::new(BrowserService {
+            state: state.clone(),
+        }))
+        .add_service(ClientIpcServer::new(ClientService {
+            state: state.clone(),
+        }))
+        .add_service(agent::agent_admin_server::AgentAdminServer::new(
+            AgentAdminService {
+                state: state.clone(),
+            },
+        ));
+    let http_grpc_web = http_grpc_web_builder
+        .routes()
+        .into_axum_router()
+        .layer(tonic_web::GrpcWebLayer::new())
+        .layer(grpc_web_cors());
+
     let http_app = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/favicon.ico", get(favicon))
@@ -3740,7 +3774,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/{id}", get(root_page))
         .route("/{id}/{*path}", get(serve_file))
         .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(http_grpc_web);
     let grpc_service = WebViewService {
         state: state.clone(),
     };
@@ -3760,12 +3795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let grpc_server = Server::builder()
         .accept_http1(true)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(grpc_web_cors())
         .layer(tonic_web::GrpcWebLayer::new())
         .add_service(WebViewIpcServer::new(grpc_service))
         .add_service(BrowserIpcServer::new(browser_service))
@@ -4827,30 +4857,18 @@ fn response_from_file_bytes(
     }
 }
 
-fn rewrite_host_html(html: &str, id: &str, grpc_uri: &str) -> String {
+fn rewrite_host_html(html: &str, id: &str, _grpc_uri: &str) -> String {
     static BASE_TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let base = BASE_TAG.get_or_init(|| {
         regex::Regex::new(r#"(?i)<base([^>]*href\s*=\s*)(["'])[^"']*["']"#).expect("base tag regex")
     });
-    let mut rewritten = base
-        .replace(html, |captures: &regex::Captures<'_>| {
-            format!(
-                "<base{}{}{}/{}{}",
-                &captures[1], &captures[2], id, "", &captures[2]
-            )
-        })
-        .into_owned();
-    let script = format!(
-        "<script>window.RemoteBlazor=window.RemoteBlazor||{{}};window.RemoteBlazor.grpcHost={};</script>",
-        serde_json::to_string(grpc_uri).unwrap_or_else(|_| "\"\"".into())
-    );
-    let lower = rewritten.to_ascii_lowercase();
-    if let Some(index) = lower.find("</head>") {
-        rewritten.insert_str(index, &script);
-    } else {
-        rewritten.insert_str(0, &script);
-    }
-    rewritten
+    base.replace(html, |captures: &regex::Captures<'_>| {
+        format!(
+            "<base{}{}{}/{}{}",
+            &captures[1], &captures[2], id, "", &captures[2]
+        )
+    })
+    .into_owned()
 }
 
 fn normalize_path(path: &str) -> String {

@@ -74,7 +74,7 @@ namespace FileSyncServer.Tests
 
             // Process checks (consider moving to fixtures)
             Process.GetProcessesByName("Client").Length.Should().BeGreaterThan(0, "Client process should be running.");
-            Process.GetProcessesByName("RemoteWebViewService").Length.Should().BeGreaterThan(0, "Server process should be running.");
+            Process.GetProcessesByName(Utilities.ServerProcessName).Length.Should().BeGreaterThan(0, "Server process should be running.");
 
             if (!File.Exists(filePath))
             {

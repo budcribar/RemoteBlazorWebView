@@ -206,8 +206,9 @@ namespace FileSyncServer.Tests.Remote
             await Expect(SharedControlFixture.Count(owner)).ToContainTextAsync("Current count: 1", new LocatorAssertionsToContainTextOptions { Timeout = 15000 });
 
             // The viewer reaches the relay through a port of the test's own, which the test can cut and restore.
-            using var network = new TcpForwarder(new System.Uri(_fixture.Url).Port);
-            var viewer = await _fixture.OpenMirror($"https://localhost:{network.Port}/");
+            var relayUri = new System.Uri(_fixture.Url);
+            using var network = new TcpForwarder(relayUri.Port);
+            var viewer = await _fixture.OpenMirror($"{relayUri.Scheme}://{relayUri.Host}:{network.Port}/");
             await Expect(SharedControlFixture.Count(viewer)).ToContainTextAsync("Current count: 1", new LocatorAssertionsToContainTextOptions { Timeout = 20000 });
             await Expect(viewer.Locator("#rbwv-connection-lost")).ToHaveCountAsync(0);
             Assert.Equal("connected", await ConnectionState(viewer));

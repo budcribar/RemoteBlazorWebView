@@ -30,11 +30,16 @@ namespace FileSyncServer.Tests
             }
         }
 
+        private static readonly Uri RustHttpServerUri = new("http://127.0.0.1:5001");
+        private static readonly Uri RustGrpcServerUri = new("http://127.0.0.1:5002");
+        private static readonly Uri DefaultServerUri = new("https://localhost:5001");
+
         public static bool IsRust => string.Equals(Environment.GetEnvironmentVariable("Rust"), "true", StringComparison.OrdinalIgnoreCase);
+        public static string ServerProcessName => IsRust ? "remote-webview-server" : "RemoteWebViewService";
         public static string HttpServerUrl => IsRust ? "http://127.0.0.1:5001" : "https://localhost:5001";
         public static string GrpcServerUrl => IsRust ? "http://127.0.0.1:5002" : "https://localhost:5001";
-        public static Uri HttpServerUri => new(HttpServerUrl);
-        public static Uri GrpcServerUri => new(GrpcServerUrl);
+        public static Uri HttpServerUri => IsRust ? RustHttpServerUri : DefaultServerUri;
+        public static Uri GrpcServerUri => IsRust ? RustGrpcServerUri : DefaultServerUri;
 
         private static string RepositoryRoot
         {
@@ -44,7 +49,8 @@ namespace FileSyncServer.Tests
                 {
                     for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
                     {
-                        if (File.Exists(Path.Combine(directory.FullName, "runtests.ps1")) &&
+                        if ((File.Exists(Path.Combine(directory.FullName, "RunTests.ps1")) ||
+                             File.Exists(Path.Combine(directory.FullName, "runtests.ps1"))) &&
                             Directory.Exists(Path.Combine(directory.FullName, "rust", "remote-webview-server")))
                             return directory.FullName;
                     }
@@ -111,14 +117,14 @@ namespace FileSyncServer.Tests
             }
         }
 
-        private static void WaitUntilServerPortClosed()
+        private static void WaitUntilPortClosed(int port)
         {
             for (int i = 0; i < 50; i++)
             {
                 try
                 {
                     using var client = new TcpClient();
-                    client.Connect("127.0.0.1", 5001);
+                    client.Connect("127.0.0.1", port);
                 }
                 catch
                 {
@@ -126,6 +132,13 @@ namespace FileSyncServer.Tests
                 }
                 Thread.Sleep(100);
             }
+        }
+
+        private static void WaitUntilServerPortClosed()
+        {
+            WaitUntilPortClosed(5001);
+            if (IsRust)
+                WaitUntilPortClosed(5002);
         }
 
         private static void WaitForServerHealth(Process process)
@@ -136,9 +149,9 @@ namespace FileSyncServer.Tests
                 try
                 {
                     if (process.HasExited)
-                        throw new InvalidOperationException($"RemoteWebViewService exited with code {process.ExitCode} before {HttpServerUrl}/health responded.");
+                        throw new InvalidOperationException($"{ServerProcessName} exited with code {process.ExitCode} before {HttpServerUrl}/health responded.");
                 }
-                catch (InvalidOperationException ex) when (ex.Message.StartsWith("RemoteWebViewService exited", StringComparison.Ordinal))
+                catch (InvalidOperationException ex) when (ex.Message.StartsWith($"{ServerProcessName} exited", StringComparison.Ordinal))
                 {
                     throw;
                 }
@@ -157,7 +170,7 @@ namespace FileSyncServer.Tests
                 Thread.Sleep(100);
             }
 
-            throw new TimeoutException($"RemoteWebViewService did not answer {HttpServerUrl}/health within 20s after the previous server exited.");
+            throw new TimeoutException($"{ServerProcessName} did not answer {HttpServerUrl}/health within 20s after the previous server exited.");
         }
 
         public static Process StartCsharpServer()
@@ -202,10 +215,10 @@ namespace FileSyncServer.Tests
             StopNamedProcesses("remote-webview-server");
             WaitUntilServerPortClosed();
             var workingDirectory = Path.Combine(RepositoryRoot, "rust", "remote-webview-server", "target", "release");
-            var executable = "remote-webview-server.exe";
+            var executable = OperatingSystem.IsWindows() ? "remote-webview-server.exe" : "remote-webview-server";
             var f = Path.Combine(workingDirectory, executable);
             if (!File.Exists(f))
-                throw new FileNotFoundException("Rust relay executable not found. Build it with runtests.ps1 -Rust first.", f);
+                throw new FileNotFoundException("Rust relay executable not found. Build it with RunTests.ps1 -Rust first.", f);
 
             Process process = new();
             process.StartInfo.FileName = f;

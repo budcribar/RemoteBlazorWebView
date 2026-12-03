@@ -251,6 +251,7 @@ namespace FileSyncServer.Tests
             {
                 webView.Id = Guid.NewGuid();
                 webView.ServerUri = Utilities.HttpServerUri;
+                webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
 
                 webView.Connected += (sender, e) =>
@@ -303,6 +304,7 @@ namespace FileSyncServer.Tests
                 {
                     webView.Id = Guid.NewGuid();
                     webView.ServerUri = Utilities.HttpServerUri;
+                    webView.GrpcBaseUri = Utilities.GrpcServerUri;
                     webView.EnableMirrors = true;
 
                     webView.Connected += (sender, e) =>

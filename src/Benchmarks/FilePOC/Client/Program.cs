@@ -9,8 +9,23 @@ namespace Client
 {
     static class Program
     {
-        // Define the server address. Use 'https' for secure connection.
-        private const string ServerAddress = "https://localhost:5001"; // Use HTTPS
+        private const string DefaultServerAddress = "https://localhost:5001";
+
+        private static (string HttpAddress, string GrpcAddress) ResolveServerAddresses()
+        {
+            bool isRust = string.Equals(Environment.GetEnvironmentVariable("Rust"), "true", StringComparison.OrdinalIgnoreCase);
+            string httpAddress = Environment.GetEnvironmentVariable("REMOTEWEBVIEW_HTTP_URI")
+                ?? (isRust ? "http://127.0.0.1:5001" : DefaultServerAddress);
+            string grpcAddress = Environment.GetEnvironmentVariable("REMOTEWEBVIEW_GRPC_URI")
+                ?? (isRust ? "http://127.0.0.1:5002" : httpAddress);
+
+            if (grpcAddress.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                AppContext.SetSwitch("System.Net.Http.SocketsHttpHandler.Http2UnencryptedSupport", true);
+            }
+
+            return (httpAddress.TrimEnd('/'), grpcAddress.TrimEnd('/'));
+        }
 
         static async Task<int> Main(string[] args)
         {
@@ -40,8 +55,10 @@ namespace Client
                 return 1; // Exit with error code
             }
 
+            var (httpServerAddress, grpcServerAddress) = ResolveServerAddresses();
+
             // Replace fixed delay with health check
-            bool serverIsHealthy = await Utilities.WaitForServerHealthAsync($"{ServerAddress}/health");
+            bool serverIsHealthy = await Utilities.WaitForServerHealthAsync($"{httpServerAddress}/health");
 
             if (!serverIsHealthy)
             {
@@ -50,7 +67,7 @@ namespace Client
             }
 
             // Default certificate validation. The health check above already required a trusted certificate.
-            using var channel = GrpcChannel.ForAddress(ServerAddress);
+            using var channel = GrpcChannel.ForAddress(grpcServerAddress);
 
             // Create the WebViewIPC client
             var grpcClient = new WebViewIPC.WebViewIPCClient(channel);
