@@ -109,7 +109,7 @@ namespace FileSyncServer.Tests
                 {
                     appResp.StatusCode.Should().Be(HttpStatusCode.OK);
                     var html = await appResp.Content.ReadAsStringAsync(cts.Token);
-                    html.Should().Contain($"<base href=\"{sessionIdStr}/\"");
+                    html.Should().Contain($"<base href=\"/{sessionIdStr}/\"");
                     html.Should().NotContain("window.RemoteBlazor.grpcHost");
                 }
 

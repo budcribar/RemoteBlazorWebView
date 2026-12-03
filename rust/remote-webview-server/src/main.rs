@@ -4600,7 +4600,21 @@ async fn serve_file_path(
     }
     let host_path = normalize_path(&session.html_host_path.read().await);
     let rewrite_host_page = path.eq_ignore_ascii_case(&host_path);
-    let Some(file_tx) = session.file_tx.read().await.clone() else {
+    let file_tx = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(tx) = session.file_tx.read().await.clone() {
+                break Some(tx);
+            }
+            if !state.sessions.read().await.contains_key(&id)
+                || tokio::time::Instant::now() >= deadline
+            {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let Some(file_tx) = file_tx else {
         return text_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Desktop client file stream is not connected.",
@@ -4864,8 +4878,8 @@ fn rewrite_host_html(html: &str, id: &str, _grpc_uri: &str) -> String {
     });
     base.replace(html, |captures: &regex::Captures<'_>| {
         format!(
-            "<base{}{}{}/{}{}",
-            &captures[1], &captures[2], id, "", &captures[2]
+            "<base{}{}/{}/{}",
+            &captures[1], &captures[2], id, &captures[2]
         )
     })
     .into_owned()
