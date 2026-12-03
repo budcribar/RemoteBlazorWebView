@@ -11,6 +11,8 @@ bytes = "1.11.0"
 http = "1.4.0"
 httpdate = "1.0.3"
 hmac = "0.12.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "service", "tokio"] }
 mime_guess = "2.0.5"
 notify = "8.2.0"
 percent-encoding = "2.3.2"
@@ -18,11 +20,14 @@ prost = "0.14.1"
 prost-types = "0.14.1"
 regex = "1.13.0"
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "native-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
 sha1 = "0.10.6"
 tokio = { version = "1.49.0", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "0.1.18"
 tonic = { version = "0.14.2", features = ["transport"] }
 tonic-prost = "0.14.2"

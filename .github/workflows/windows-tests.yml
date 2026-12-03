@@ -164,7 +164,6 @@ jobs:
         if: always() && steps.publish.outcome == 'success'
         env:
           Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
-          DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && '1' || '' }}
         run: |
           $props = $env:TEST_PROPS.Split(' ')
           $filter = ($env:HEADLESS_CLASSES.Split(' ') | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
@@ -265,7 +264,6 @@ jobs:
         timeout-minutes: 50
         env:
           Rust: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
-          DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT: ${{ (inputs.relay == 'rust' || (inputs.relay != 'dotnet' && github.ref_name == 'codex/rust-server')) && '1' || '' }}
           SHARD: ${{ matrix.shard }}
           SHARD_CLASSES: ${{ matrix.classes }}
           # Every class a named shard runs. Keep in step with the matrix above.

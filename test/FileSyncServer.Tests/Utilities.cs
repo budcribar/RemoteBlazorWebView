@@ -23,23 +23,26 @@ namespace FileSyncServer.Tests
     {
         static Utilities()
         {
-            if (IsRust)
-            {
-                AppContext.SetSwitch("System.Net.Http.SocketsHttpHandler.Http2UnencryptedSupport", true);
-                base_URL = HttpServerUrl;
-            }
         }
 
-        private static readonly Uri RustHttpServerUri = new("http://127.0.0.1:5001");
-        private static readonly Uri RustGrpcServerUri = new("http://127.0.0.1:5002");
         private static readonly Uri DefaultServerUri = new("https://localhost:5001");
 
         public static bool IsRust => string.Equals(Environment.GetEnvironmentVariable("Rust"), "true", StringComparison.OrdinalIgnoreCase);
         public static string ServerProcessName => IsRust ? "remote-webview-server" : "RemoteWebViewService";
-        public static string HttpServerUrl => IsRust ? "http://127.0.0.1:5001" : "https://localhost:5001";
-        public static string GrpcServerUrl => IsRust ? "http://127.0.0.1:5002" : "https://localhost:5001";
-        public static Uri HttpServerUri => IsRust ? RustHttpServerUri : DefaultServerUri;
-        public static Uri GrpcServerUri => IsRust ? RustGrpcServerUri : DefaultServerUri;
+        public static string HttpServerUrl => "https://localhost:5001";
+        public static string GrpcServerUrl => "https://localhost:5001";
+        public static Uri HttpServerUri => DefaultServerUri;
+        public static Uri GrpcServerUri => DefaultServerUri;
+
+        internal static HttpClientHandler CreateHttpClientHandler()
+        {
+            var handler = new HttpClientHandler();
+            if (!OperatingSystem.IsWindows())
+            {
+                handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+            }
+            return handler;
+        }
 
         private static string RepositoryRoot
         {
@@ -137,13 +140,36 @@ namespace FileSyncServer.Tests
         private static void WaitUntilServerPortClosed()
         {
             WaitUntilPortClosed(5001);
-            if (IsRust)
-                WaitUntilPortClosed(5002);
+        }
+
+        private static (string CertPath, string KeyPath) EnsureDevCertPem()
+        {
+            var certPath = Path.Combine(Path.GetTempPath(), "rbwv-rust-devcert.pem");
+            var keyPath = Path.ChangeExtension(certPath, ".key");
+            if (File.Exists(certPath) && File.Exists(keyPath))
+                return (certPath, keyPath);
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "dotnet",
+                Arguments = $"dev-certs https -ep \"{certPath}\" --format Pem --no-password",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet dev-certs.");
+            var stdout = proc.StandardOutput.ReadToEnd();
+            var stderr = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(15000) || proc.ExitCode != 0 || !File.Exists(certPath) || !File.Exists(keyPath))
+                throw new InvalidOperationException($"Failed to export ASP.NET Core dev cert PEM (exit {proc.ExitCode}): {stdout} {stderr}");
+            return (certPath, keyPath);
         }
 
         private static void WaitForServerHealth(Process process)
         {
-            using var httpClient = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            using var handler = CreateHttpClientHandler();
+            using var httpClient = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
             for (int i = 0; i < 200; i++)
             {
                 try
@@ -220,13 +246,16 @@ namespace FileSyncServer.Tests
             if (!File.Exists(f))
                 throw new FileNotFoundException("Rust relay executable not found. Build it with RunTests.ps1 -Rust first.", f);
 
+            var (certPath, keyPath) = EnsureDevCertPem();
+
             Process process = new();
             process.StartInfo.FileName = f;
             process.StartInfo.WorkingDirectory = workingDirectory;
             process.StartInfo.UseShellExecute = false;
             process.StartInfo.CreateNoWindow = true;
-            process.StartInfo.Environment["REMOTEWEBVIEW_HTTP_ADDR"] = "127.0.0.1:5001";
-            process.StartInfo.Environment["REMOTEWEBVIEW_GRPC_ADDR"] = "127.0.0.1:5002";
+            process.StartInfo.Environment["REMOTEWEBVIEW_HTTP_ADDR"] = "localhost:5001";
+            process.StartInfo.Environment["REMOTEWEBVIEW_TLS_CERT_PATH"] = certPath;
+            process.StartInfo.Environment["REMOTEWEBVIEW_TLS_KEY_PATH"] = keyPath;
             process.StartInfo.Environment["REMOTEWEBVIEW_GRPC_PUBLIC_URI"] = GrpcServerUrl;
             process.StartInfo.Environment["REMOTEWEBVIEW_HTTP_PUBLIC_URI"] = HttpServerUrl;
             process.Start();
@@ -733,7 +762,7 @@ namespace FileSyncServer.Tests
 
         public static async Task<List<string>> GetIds()
         {
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -744,7 +773,7 @@ namespace FileSyncServer.Tests
 
         public static async Task SetServerCache(bool isEnabled)
         {
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -764,7 +793,7 @@ namespace FileSyncServer.Tests
 
         public static async Task SetClientCache(bool isEnabled)
         {
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -784,7 +813,7 @@ namespace FileSyncServer.Tests
 
         public static async Task<bool> GetServerCache()
         {
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -798,7 +827,7 @@ namespace FileSyncServer.Tests
 
         public static async Task<bool> GetClientCache()
         {
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(GrpcServerUrl, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -814,7 +843,7 @@ namespace FileSyncServer.Tests
         public static async Task ShutdownAsync(string id, string? url = null)
         {
             url ??= GrpcServerUrl;
-            var httpHandler = new HttpClientHandler();
+            var httpHandler = CreateHttpClientHandler();
 
             // Create the gRPC channel with the custom handler
             using var channel = GrpcChannel.ForAddress(url, new GrpcChannelOptions { HttpHandler = httpHandler });
@@ -830,7 +859,7 @@ namespace FileSyncServer.Tests
         public static HttpClient Client(HttpMessageHandler? handler = null)
         {
             // Instantiate HttpClient with the provided handler or default handler
-            var client = handler != null ? new HttpClient(handler) : new HttpClient();
+            var client = handler != null ? new HttpClient(handler) : new HttpClient(CreateHttpClientHandler());
 
             // Set the base address
             client.BaseAddress = new Uri(BASEURL);

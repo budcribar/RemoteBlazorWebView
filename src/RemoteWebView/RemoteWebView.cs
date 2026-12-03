@@ -168,14 +168,8 @@ namespace PeakSWC.RemoteWebView
                     throw exception1;
                 }
                 // Wait for server to start
-                var serverUri = blazorWebView.ServerUri;
-                var grpcBaseUri = blazorWebView.GrpcBaseUri;
-                if (grpcBaseUri == serverUri && serverUri.Scheme == Uri.UriSchemeHttp)
-                {
-                    grpcBaseUri = Task.Run(() => GetGrpcBaseUriAsync(serverUri), CancellationToken.None).GetAwaiter().GetResult() ?? grpcBaseUri;
-                }
 
-                channel = GrpcChannel.ForAddress(grpcBaseUri,
+                channel = GrpcChannel.ForAddress(blazorWebView.GrpcBaseUri,
                     new GrpcChannelOptions
                     {
                         HttpHandler = new AppKeyHandler(appKey)

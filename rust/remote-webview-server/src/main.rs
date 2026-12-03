@@ -71,6 +71,7 @@ type AlertsOutbound = Pin<Box<dyn Stream<Item = Result<agent::AlertUpload, Statu
 struct BrowserClient {
     key: String,
     owner: bool,
+    join_order: u64,
 }
 
 struct Session {
@@ -93,9 +94,12 @@ struct Session {
     browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
     message_history: Mutex<Vec<StringRequest>>,
     clients: Mutex<HashMap<String, BrowserClient>>,
+    next_join_order: std::sync::atomic::AtomicU64,
     owner_client_id: RwLock<String>,
     primary_client_id: RwLock<String>,
     owner_control_initialized: std::sync::atomic::AtomicBool,
+    restart_requested: std::sync::atomic::AtomicBool,
+    closed_tx: tokio::sync::watch::Sender<bool>,
     lent_by: RwLock<String>,
     control_change: Mutex<()>,
     sequence: Mutex<(u32, BTreeMap<u32, SendSequenceMessageRequest>)>,
@@ -2490,9 +2494,12 @@ impl WebViewIpc for WebViewService {
             browser_messages,
             message_history: Mutex::new(Vec::new()),
             clients: Mutex::new(HashMap::new()),
+            next_join_order: std::sync::atomic::AtomicU64::new(1),
             owner_client_id: RwLock::new(String::new()),
             primary_client_id: RwLock::new(String::new()),
             owner_control_initialized: std::sync::atomic::AtomicBool::new(false),
+            restart_requested: std::sync::atomic::AtomicBool::new(false),
+            closed_tx: tokio::sync::watch::channel(false).0,
             lent_by: RwLock::new(String::new()),
             control_change: Mutex::new(()),
             sequence: Mutex::new((1, BTreeMap::new())),
@@ -2544,6 +2551,7 @@ impl WebViewIpc for WebViewService {
                 false
             };
             drop(sessions);
+            let _ = session.closed_tx.send(true);
             if removed {
                 let _ = client_events.send(());
             }
@@ -2669,6 +2677,7 @@ impl WebViewIpc for WebViewService {
                 }))
                 .await;
             self.state.sessions.write().await.remove(&id);
+            let _ = session.closed_tx.send(true);
             let _ = self.state.client_events.send(());
         }
         Ok(GrpcResponse::new(()))
@@ -2771,13 +2780,15 @@ impl BrowserIpc for BrowserService {
                     "ClientId is already connected with another key",
                 ));
             }
-            clients.insert(
-                request.client_id.clone(),
-                BrowserClient {
+            clients
+                .entry(request.client_id.clone())
+                .or_insert_with(|| BrowserClient {
                     key: request.client_key.clone(),
                     owner: false,
-                },
-            );
+                    join_order: session
+                        .next_join_order
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                });
         }
         let is_owner = request.is_owner
             && (session.owner_key.is_empty() || {
@@ -2794,6 +2805,7 @@ impl BrowserIpc for BrowserService {
             let history = session.message_history.lock().await;
             (history.clone(), session.browser_messages.subscribe())
         };
+        let mut closed_rx = session.closed_tx.subscribe();
         {
             let _control = session.control_change.lock().await;
             let current_primary = session.primary_client_id.read().await.clone();
@@ -2821,8 +2833,11 @@ impl BrowserIpc for BrowserService {
         let client_id = request.client_id.clone();
         let session_for_stream = session.clone();
         tokio::spawn(async move {
-            let mut closed = false;
+            let mut closed = *closed_rx.borrow();
             for message in history {
+                if closed {
+                    break;
+                }
                 let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
                 if !is_primary && message.request.contains("EndInvokeDotNet") {
                     continue;
@@ -2835,6 +2850,11 @@ impl BrowserIpc for BrowserService {
             while !closed {
                 tokio::select! {
                     _ = tx.closed() => break,
+                    changed = closed_rx.changed() => {
+                        if changed.is_err() || *closed_rx.borrow() {
+                            break;
+                        }
+                    }
                     message = messages.recv() => match message {
                         Ok(message) => {
                             let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
@@ -2853,6 +2873,9 @@ impl BrowserIpc for BrowserService {
             let mut clients = session_for_stream.clients.lock().await;
             clients.remove(&client_id);
             drop(clients);
+            if *session_for_stream.closed_tx.borrow() {
+                return;
+            }
             let was_primary = *session_for_stream.primary_client_id.read().await == client_id;
             let owner = session_for_stream.owner_client_id.read().await.clone();
             if was_primary
@@ -2870,6 +2893,7 @@ impl BrowserIpc for BrowserService {
                     }))
                     .await;
                 sessions.write().await.remove(&stream_id);
+                let _ = session_for_stream.closed_tx.send(true);
                 let _ = client_events.send(());
             }
             broadcast_participants(&session_for_stream).await;
@@ -2917,9 +2941,12 @@ impl BrowserIpc for BrowserService {
                 }
                 clients
                     .entry(request.client_id.clone())
-                    .or_insert(BrowserClient {
+                    .or_insert_with(|| BrowserClient {
                         key: request.client_key.clone(),
                         owner: false,
+                        join_order: session
+                            .next_join_order
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     });
                 drop(clients);
                 *session.primary_client_id.write().await = request.client_id.clone();
@@ -3082,7 +3109,16 @@ impl BrowserIpc for BrowserService {
             .is_some_and(|client| client.key == request.client_key);
         let owner = session.owner_client_id.read().await.clone();
         let primary = session.primary_client_id.read().await.clone();
-        if valid && (request.client_id == owner || request.client_id == primary) {
+        if valid
+            && (request.client_id == owner || request.client_id == primary)
+            && !session
+                .restart_requested
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = session.browser_messages.send(StringRequest {
+                id: request.id.clone(),
+                request: "restarting:".into(),
+            });
             let _ = session
                 .create_tx
                 .send(Ok(WebMessageResponse {
@@ -3091,9 +3127,39 @@ impl BrowserIpc for BrowserService {
                     cookies: String::new(),
                 }))
                 .await;
-            let _ = session.browser_messages.send(StringRequest {
-                id: request.id,
-                request: "restarting:".into(),
+            let sessions = self.state.sessions.clone();
+            let client_events = self.state.client_events.clone();
+            let session_id = request.id.clone();
+            let restarting_session = session.clone();
+            tokio::spawn(async move {
+                let mut closed_rx = restarting_session.closed_tx.subscribe();
+                let wait = async {
+                    while !*closed_rx.borrow() {
+                        if closed_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(30), wait)
+                    .await
+                    .is_err()
+                {
+                    let mut sessions = sessions.write().await;
+                    let removed = if sessions
+                        .get(&session_id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &restarting_session))
+                    {
+                        sessions.remove(&session_id);
+                        true
+                    } else {
+                        false
+                    };
+                    drop(sessions);
+                    let _ = restarting_session.closed_tx.send(true);
+                    if removed {
+                        let _ = client_events.send(());
+                    }
+                }
             });
         }
         Ok(GrpcResponse::new(()))
@@ -3105,8 +3171,10 @@ async fn broadcast_participants(session: &Session) {
     let primary = session.primary_client_id.read().await.clone();
     let lent_by = session.lent_by.read().await.clone();
     let clients = session.clients.lock().await;
-    let participants = clients
-        .iter()
+    let mut ordered = clients.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(_, client)| client.join_order);
+    let participants = ordered
+        .into_iter()
         .map(|(id, client)| {
             let mut participant = serde_json::json!({
                 "id": id,
@@ -3642,12 +3710,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(EventLogLayer(EventLog(event_log.clone())))
         .with(tracing_subscriber::fmt::layer())
         .init();
-    let http_addr = env::var("REMOTEWEBVIEW_HTTP_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:5080".into())
-        .parse::<SocketAddr>()?;
-    let grpc_addr = env::var("REMOTEWEBVIEW_GRPC_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:5081".into())
-        .parse::<SocketAddr>()?;
+    let tls_acceptor = load_tls_acceptor()?;
+    let scheme = if tls_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let raw_http_addr =
+        env::var("REMOTEWEBVIEW_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:5001".into());
+    let bind_addrs = resolve_bind_addrs(&raw_http_addr)?;
+    let primary_http_addr = bind_addrs[0];
+    let separate_grpc_addr = env::var("REMOTEWEBVIEW_GRPC_ADDR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && v != raw_http_addr.trim())
+        .map(|v| v.parse::<SocketAddr>())
+        .transpose()?
+        .filter(|addr| *addr != primary_http_addr);
     let client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -3659,8 +3738,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(600);
-    let grpc_public_uri =
-        env::var("REMOTEWEBVIEW_GRPC_PUBLIC_URI").unwrap_or_else(|_| format!("http://{grpc_addr}"));
+    let default_public_uri = if raw_http_addr.trim().to_ascii_lowercase().starts_with("localhost:")
+    {
+        format!("{scheme}://{}", raw_http_addr.trim())
+    } else {
+        format!("{scheme}://{primary_http_addr}")
+    };
+    let public_base_url = env::var("PUBLIC_BASE_URL")
+        .ok()
+        .or_else(|| env::var("REMOTEWEBVIEW_HTTP_PUBLIC_URI").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| Some(default_public_uri.clone()));
+    let grpc_public_uri = env::var("REMOTEWEBVIEW_GRPC_PUBLIC_URI")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| match separate_grpc_addr {
+            Some(addr) => format!("http://{addr}"),
+            None => public_base_url
+                .clone()
+                .unwrap_or_else(|| default_public_uri.clone()),
+        });
     let process_metrics = (Instant::now(), process_metrics());
     let enrollment_keys = env::var("AGENT_ENROLLMENT_KEYS")
         .unwrap_or_default()
@@ -3673,12 +3772,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|_| env::var("DOTNET_ENVIRONMENT"))
         .map(|environment| !environment.eq_ignore_ascii_case("development"))
         .unwrap_or(true);
-    let public_base_url = env::var("PUBLIC_BASE_URL")
-        .ok()
-        .or_else(|| env::var("REMOTEWEBVIEW_HTTP_PUBLIC_URI").ok())
-        .map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty())
-        .or_else(|| Some(format!("http://{http_addr}")));
     let admin_key = env::var("AGENT_ADMIN_KEY")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -3801,20 +3894,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 axum::http::HeaderName::from_static("grpc-status-details-bin"),
             ])
     };
-    let mut http_grpc_web_builder = tonic::service::Routes::builder();
-    http_grpc_web_builder
+    let mut grpc_routes_builder = tonic::service::Routes::builder();
+    grpc_routes_builder
+        .add_service(WebViewIpcServer::new(WebViewService {
+            state: state.clone(),
+        }))
         .add_service(BrowserIpcServer::new(BrowserService {
             state: state.clone(),
         }))
         .add_service(ClientIpcServer::new(ClientService {
             state: state.clone(),
         }))
+        .add_service(FileWatcherIpcServer::new(FileWatcherService))
+        .add_service(agent::agent_hub_server::AgentHubServer::new(
+            AgentHubService {
+                state: state.clone(),
+            },
+        ))
         .add_service(agent::agent_admin_server::AgentAdminServer::new(
             AgentAdminService {
                 state: state.clone(),
             },
         ));
-    let http_grpc_web = http_grpc_web_builder
+    let grpc_router = grpc_routes_builder
         .routes()
         .into_axum_router()
         .layer(tonic_web::GrpcWebLayer::new())
@@ -3839,48 +3941,182 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/{id}/{*path}", get(serve_file))
         .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
         .with_state(state.clone())
-        .merge(http_grpc_web);
-    let grpc_service = WebViewService {
-        state: state.clone(),
-    };
-    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
-    let actual_http = http_listener.local_addr()?;
-    let browser_service = BrowserService {
-        state: state.clone(),
-    };
-    let client_service = ClientService {
-        state: state.clone(),
-    };
-    let agent_hub_service = AgentHubService {
-        state: state.clone(),
-    };
-    let agent_admin_service = AgentAdminService {
-        state: state.clone(),
-    };
-    let grpc_server = Server::builder()
-        .accept_http1(true)
-        .layer(grpc_web_cors())
-        .layer(tonic_web::GrpcWebLayer::new())
-        .add_service(WebViewIpcServer::new(grpc_service))
-        .add_service(BrowserIpcServer::new(browser_service))
-        .add_service(ClientIpcServer::new(client_service))
-        .add_service(FileWatcherIpcServer::new(FileWatcherService))
-        .add_service(agent::agent_hub_server::AgentHubServer::new(
-            agent_hub_service,
-        ))
-        .add_service(agent::agent_admin_server::AgentAdminServer::new(
-            agent_admin_service,
-        ))
-        .serve(grpc_addr);
-    let actual_grpc = grpc_addr;
-    info!(http = %actual_http, grpc = %actual_grpc, client_cache, server_cache, "Rust relay listening");
-    println!("{{\"http\":\"http://{actual_http}/\",\"grpc\":\"http://{actual_grpc}/\"}}");
-    tokio::select! {
-        result = axum::serve(http_listener, http_app) => result?,
-        result = grpc_server => result?,
-        _ = tokio::signal::ctrl_c() => {}
+        .merge(grpc_router);
+
+    let mut listeners = Vec::new();
+    for (index, addr) in bind_addrs.iter().enumerate() {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listeners.push(listener),
+            Err(err) if index > 0 => {
+                warn!(addr = %addr, error = %err, "secondary loopback address unavailable");
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let actual_http = listeners[0].local_addr()?;
+    let actual_grpc_display = separate_grpc_addr
+        .map(|addr| format!("http://{addr}/"))
+        .unwrap_or_else(|| format!("{scheme}://{actual_http}/"));
+    info!(
+        http = %actual_http,
+        scheme = %scheme,
+        grpc = %actual_grpc_display,
+        client_cache,
+        server_cache,
+        "Rust relay listening"
+    );
+    println!(
+        "{{\"http\":\"{scheme}://{actual_http}/\",\"grpc\":\"{actual_grpc_display}\"}}"
+    );
+
+    for listener in listeners {
+        let app = http_app.clone();
+        let acceptor = tls_acceptor.clone();
+        tokio::spawn(async move {
+            serve_unified_listener(listener, app, acceptor).await;
+        });
+    }
+
+    if let Some(grpc_addr) = separate_grpc_addr {
+        let grpc_server = Server::builder()
+            .accept_http1(true)
+            .layer(grpc_web_cors())
+            .layer(tonic_web::GrpcWebLayer::new())
+            .add_service(WebViewIpcServer::new(WebViewService {
+                state: state.clone(),
+            }))
+            .add_service(BrowserIpcServer::new(BrowserService {
+                state: state.clone(),
+            }))
+            .add_service(ClientIpcServer::new(ClientService {
+                state: state.clone(),
+            }))
+            .add_service(FileWatcherIpcServer::new(FileWatcherService))
+            .add_service(agent::agent_hub_server::AgentHubServer::new(
+                AgentHubService {
+                    state: state.clone(),
+                },
+            ))
+            .add_service(agent::agent_admin_server::AgentAdminServer::new(
+                AgentAdminService {
+                    state: state.clone(),
+                },
+            ))
+            .serve(grpc_addr);
+        tokio::select! {
+            result = grpc_server => result?,
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
     }
     Ok(())
+}
+
+fn resolve_bind_addrs(raw: &str) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error>> {
+    let trimmed = raw.trim();
+    if let Some(port_str) = trimmed
+        .strip_prefix("localhost:")
+        .or_else(|| trimmed.strip_prefix("LOCALHOST:"))
+    {
+        let port: u16 = port_str.parse()?;
+        return Ok(vec![
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        ]);
+    }
+    Ok(vec![trimmed.parse::<SocketAddr>()?])
+}
+
+fn load_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std::error::Error>> {
+    let cert_bytes = if let Ok(path) = env::var("REMOTEWEBVIEW_TLS_CERT_PATH") {
+        let path = path.trim();
+        if path.is_empty() {
+            None
+        } else {
+            Some(std::fs::read(path)?)
+        }
+    } else if let Ok(pem) = env::var("REMOTEWEBVIEW_TLS_CERT_PEM") {
+        if pem.trim().is_empty() {
+            None
+        } else {
+            Some(pem.into_bytes())
+        }
+    } else {
+        None
+    };
+
+    let Some(cert_bytes) = cert_bytes else {
+        return Ok(None);
+    };
+
+    let key_bytes = if let Ok(path) = env::var("REMOTEWEBVIEW_TLS_KEY_PATH") {
+        std::fs::read(path.trim())?
+    } else if let Ok(pem) = env::var("REMOTEWEBVIEW_TLS_KEY_PEM") {
+        pem.into_bytes()
+    } else {
+        return Err("REMOTEWEBVIEW_TLS_KEY_PATH or REMOTEWEBVIEW_TLS_KEY_PEM is required when TLS cert is set".into());
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cert_reader = std::io::BufReader::new(cert_bytes.as_slice());
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        return Err("No certificates found in TLS PEM".into());
+    }
+    let mut key_reader = std::io::BufReader::new(key_bytes.as_slice());
+    let key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or("No private key found in TLS key PEM")?;
+
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
+}
+
+async fn serve_unified_listener(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+) {
+    loop {
+        let (stream, _peer_addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                warn!(error = %err, "accept failed");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        let acceptor = tls_acceptor.clone();
+        tokio::spawn(async move {
+            let service = hyper_util::service::TowerToHyperService::new(app);
+            let mut builder = hyper_util::server::conn::auto::Builder::new(
+                hyper_util::rt::TokioExecutor::new(),
+            );
+            builder.http2().enable_connect_protocol();
+            if let Some(acceptor) = acceptor {
+                match acceptor.accept(stream).await {
+                    Ok(tls_stream) => {
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
+                            tracing::debug!(error = %err, "TLS connection closed");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "TLS handshake failed");
+                    }
+                }
+            } else {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
+                    tracing::debug!(error = %err, "HTTP connection closed");
+                }
+            }
+        });
+    }
 }
 
 async fn grpc_base_uri(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {

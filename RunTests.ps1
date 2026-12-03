@@ -107,7 +107,6 @@ if ($Fast -and $Build) {
 }
 if ($Rust) {
     $env:Rust = 'true'
-    $env:DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT = '1'
     $localCargoHome = Join-Path $PSScriptRoot '.toolchains/cargo'
     if (Test-Path (Join-Path $localCargoHome 'bin/cargo.exe')) {
         $env:CARGO_HOME = $localCargoHome

@@ -48,13 +48,6 @@ public class ClientFixture : IDisposable
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        processStartInfo.Environment["REMOTEWEBVIEW_HTTP_URI"] = Utilities.HttpServerUrl;
-        processStartInfo.Environment["REMOTEWEBVIEW_GRPC_URI"] = Utilities.GrpcServerUrl;
-        if (Utilities.IsRust)
-        {
-            processStartInfo.Environment["Rust"] = "true";
-            processStartInfo.Environment["DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT"] = "1";
-        }
 
         ClientProcess = new Process
         {

@@ -56,8 +56,9 @@ namespace FileSyncServer.Tests
                     doc.RootElement.GetProperty("grpcBaseUri").GetString().Should().Be(Utilities.GrpcServerUrl);
                 }
 
-                // 2. Register a session via WebViewIPC + ClientFileSyncManager over native gRPC
-                using var grpcChannel = GrpcChannel.ForAddress(Utilities.GrpcServerUrl);
+                // 2. Register a session via WebViewIPC + ClientFileSyncManager over native gRPC on the single HTTPS port
+                using var grpcHandler = Utilities.CreateHttpClientHandler();
+                using var grpcChannel = GrpcChannel.ForAddress(Utilities.GrpcServerUrl, new GrpcChannelOptions { HttpHandler = grpcHandler });
                 var webViewClient = new WebViewIPC.WebViewIPCClient(grpcChannel);
                 var sessionId = Guid.NewGuid();
                 var sessionIdStr = sessionId.ToString();
@@ -113,23 +114,16 @@ namespace FileSyncServer.Tests
                     html.Should().NotContain("window.RemoteBlazor.grpcHost");
                 }
 
-                // 4. ClientIPC via native gRPC (5002), gRPC-Web on HTTP port (5001), and gRPC-Web on gRPC port (5002)
+                // 4. ClientIPC via native gRPC AND gRPC-Web on the same single HTTPS port (5001)
                 var nativeClientIpc = new ClientIPC.ClientIPCClient(grpcChannel);
                 var nativeStatus = await nativeClientIpc.GetServerStatusAsync(new Empty(), cancellationToken: cts.Token);
                 nativeStatus.ConnectionResponses.Should().ContainSingle(c => c.Id == sessionIdStr && c.TotalFilesRead >= 2 && c.TotalBytesRead > 0);
 
-                using (var httpGrpcWebHandler = new GrpcWebHandler(GrpcWebMode.GrpcWebText, new HttpClientHandler()))
+                using (var httpGrpcWebHandler = new GrpcWebHandler(GrpcWebMode.GrpcWebText, Utilities.CreateHttpClientHandler()))
                 using (var httpGrpcWebChannel = GrpcChannel.ForAddress(Utilities.HttpServerUrl, new GrpcChannelOptions { HttpHandler = httpGrpcWebHandler }))
                 {
                     var httpStatus = await new ClientIPC.ClientIPCClient(httpGrpcWebChannel).GetServerStatusAsync(new Empty(), cancellationToken: cts.Token);
                     httpStatus.ConnectionResponses.Should().ContainSingle(c => c.Id == sessionIdStr);
-                }
-
-                using (var grpcGrpcWebHandler = new GrpcWebHandler(GrpcWebMode.GrpcWebText, new HttpClientHandler()))
-                using (var grpcGrpcWebChannel = GrpcChannel.ForAddress(Utilities.GrpcServerUrl, new GrpcChannelOptions { HttpHandler = grpcGrpcWebHandler }))
-                {
-                    var grpcWebStatus = await new ClientIPC.ClientIPCClient(grpcGrpcWebChannel).GetServerStatusAsync(new Empty(), cancellationToken: cts.Token);
-                    grpcWebStatus.ConnectionResponses.Should().ContainSingle(c => c.Id == sessionIdStr);
                 }
 
                 // 5. Cache toggle RPCs
@@ -143,8 +137,8 @@ namespace FileSyncServer.Tests
                 await Utilities.SetServerCache(false);
                 (await Utilities.GetServerCache()).Should().BeFalse();
 
-                // 6. BrowserIPC over gRPC-Web on HTTP port (5001) + primary disconnect handoff back to owner
-                using var browserWebHandler = new GrpcWebHandler(GrpcWebMode.GrpcWebText, new HttpClientHandler());
+                // 6. BrowserIPC over gRPC-Web on the single HTTPS port (5001) + primary disconnect handoff back to owner
+                using var browserWebHandler = new GrpcWebHandler(GrpcWebMode.GrpcWebText, Utilities.CreateHttpClientHandler());
                 using var browserChannel = GrpcChannel.ForAddress(Utilities.HttpServerUrl, new GrpcChannelOptions { HttpHandler = browserWebHandler });
                 var browserClient = new BrowserIPC.BrowserIPCClient(browserChannel);
 
