@@ -55,6 +55,13 @@ on:
         options:
           - full
           - quick
+      relay:
+        description: "dotnet uses RemoteWebViewService (NoAuthorization). rust builds and runs rust/remote-webview-server."
+        type: choice
+        default: dotnet
+        options:
+          - dotnet
+          - rust
   workflow_call:
 
 permissions:
@@ -73,7 +80,7 @@ env:
   # Test runs use these on every dotnet test call.
   TEST_PROPS: -c Release --no-build -p:Platform=x64 -p:EnableWindowsTargeting=true -p:GeneratePackageOnBuild=false -p:PackAsTool=false
   # The classes FileSyncServer headless runs. The desktop `rest` shard excludes them.
-  HEADLESS_CLASSES: FileFetchingTests ClientCachingTests ServerCachingTests ConcurrentRequestsTests LoadTest PerformanceTests TestMisc
+  HEADLESS_CLASSES: FileFetchingTests ClientCachingTests ServerCachingTests ConcurrentRequestsTests LoadTest PerformanceTests TestMisc RustRelaySmokeTests
 
 jobs:
   unit:
@@ -146,12 +153,17 @@ jobs:
         id: publish
         if: always() && steps.build.outcome == 'success'
         uses: ./.github/actions/windows-test-publish
+        with:
+          relay: ${{ inputs.relay || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
 
       # Client.exe is copied into the test output by the FileSyncServer.Tests
       # build. These classes drive that client and the
-      # publishNoAuth server, or only check the JS bundle size.
+      # publishNoAuth server (or rust/remote-webview-server), or only check the JS bundle size.
       - name: Test FileSyncServer headless
         if: always() && steps.publish.outcome == 'success'
+        env:
+          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay == '' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
+          DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT: ${{ (inputs.relay == 'rust' || (inputs.relay == '' && github.ref_name == 'codex/rust-server')) && '1' || '' }}
         run: |
           $props = $env:TEST_PROPS.Split(' ')
           $filter = ($env:HEADLESS_CLASSES.Split(' ') | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
@@ -209,6 +221,7 @@ jobs:
         uses: ./.github/actions/windows-test-publish
         with:
           tutorial: "true"
+          relay: ${{ inputs.relay || (github.ref_name == 'codex/rust-server' && 'rust' || 'dotnet') }}
 
       # Each shard starts on a fresh runner, so its first test used to be the
       # runner's first Edge start and the first start of a tutorial build
@@ -250,6 +263,8 @@ jobs:
       - name: Test FileSyncServer desktop and tutorial (${{ matrix.shard }})
         timeout-minutes: 50
         env:
+          Rust: ${{ (inputs.relay == 'rust' || (inputs.relay == '' && github.ref_name == 'codex/rust-server')) && 'true' || '' }}
+          DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT: ${{ (inputs.relay == 'rust' || (inputs.relay == '' && github.ref_name == 'codex/rust-server')) && '1' || '' }}
           SHARD: ${{ matrix.shard }}
           SHARD_CLASSES: ${{ matrix.classes }}
           # Every class a named shard runs. Keep in step with the matrix above.

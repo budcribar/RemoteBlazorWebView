@@ -14,6 +14,9 @@ inputs:
   tutorial:
     description: Check out and publish the tutorial apps
     default: "false"
+  relay:
+    description: Relay implementation to build (dotnet or rust)
+    default: "dotnet"
 
 runs:
   using: composite
@@ -21,6 +24,7 @@ runs:
     # Same publish RunTests.ps1 uses for the non-Rust server. Tests look for
     # RemoteWebViewService.exe under src/RemoteWebViewService/bin/publishNoAuth.
     - name: Publish RemoteWebViewService (NoAuthorization)
+      if: inputs.relay != 'rust'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
@@ -36,6 +40,17 @@ runs:
         New-Item -ItemType Directory -Force -Path src/RemoteWebViewService/bin/publishNoAuth/wwwroot | Out-Null
         if (-not (Test-Path 'src/RemoteWebViewService/bin/publishNoAuth/RemoteWebViewService.exe')) {
           throw 'RemoteWebViewService.exe was not published to bin/publishNoAuth'
+        }
+
+    - name: Build Rust relay (release)
+      if: inputs.relay == 'rust'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        cargo build --manifest-path rust/remote-webview-server/Cargo.toml --release
+        if (-not (Test-Path 'rust/remote-webview-server/target/release/remote-webview-server.exe')) {
+          throw 'remote-webview-server.exe was not built under rust/remote-webview-server/target/release'
         }
 
     # `dotnet dev-certs https --trust` and Import-PfxCertificate into
