@@ -4144,6 +4144,19 @@ async fn wait_for_client(
     text_response(StatusCode::OK, "ready")
 }
 
+async fn wait_for_session(state: &AppState, id: &str, timeout: Duration) -> Option<Arc<Session>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(session) = state.sessions.read().await.get(id).cloned() {
+            return Some(session);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn start_app(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -4154,7 +4167,7 @@ async fn start_app(
         return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
     };
     let id = id.to_string();
-    let session = state.sessions.read().await.get(&id).cloned();
+    let session = wait_for_session(&state, &id, Duration::from_secs(60)).await;
     let Some(session) = session else {
         if !remote_ticket_is_authenticated(&state, &headers) {
             return ticket_challenge(&state, &headers, &format!("/app/{id}"));
@@ -4420,7 +4433,7 @@ async fn root_page(
         return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
     };
     let id = parsed.to_string();
-    let session = state.sessions.read().await.get(&id).cloned();
+    let session = wait_for_session(&state, &id, Duration::from_secs(60)).await;
     let Some(session) = session else {
         if !remote_ticket_is_authenticated(&state, &headers) {
             return ticket_challenge(&state, &headers, &format!("/{id}"));
@@ -4498,7 +4511,7 @@ async fn mirror_page(
         return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
     };
     let id = parsed.to_string();
-    let session = state.sessions.read().await.get(&id).cloned();
+    let session = wait_for_session(&state, &id, Duration::from_secs(60)).await;
     let Some(session) = session else {
         if !remote_ticket_is_authenticated(&state, &headers) {
             return ticket_challenge(&state, &headers, &format!("/mirror/{id}"));
