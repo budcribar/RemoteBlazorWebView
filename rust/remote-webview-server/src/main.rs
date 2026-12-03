@@ -91,6 +91,7 @@ struct Session {
     enable_mirrors: bool,
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
     browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
+    message_history: Mutex<Vec<StringRequest>>,
     clients: Mutex<HashMap<String, BrowserClient>>,
     owner_client_id: RwLock<String>,
     primary_client_id: RwLock<String>,
@@ -2487,6 +2488,7 @@ impl WebViewIpc for WebViewService {
             enable_mirrors: request.enable_mirrors,
             create_tx: tx.clone(),
             browser_messages,
+            message_history: Mutex::new(Vec::new()),
             clients: Mutex::new(HashMap::new()),
             owner_client_id: RwLock::new(String::new()),
             primary_client_id: RwLock::new(String::new()),
@@ -2632,10 +2634,14 @@ impl WebViewIpc for WebViewService {
             id: request.id.clone(),
             request: request.message,
         };
-        let success = session.browser_messages.send(message).is_ok();
+        {
+            let mut history = session.message_history.lock().await;
+            history.push(message.clone());
+            let _ = session.browser_messages.send(message);
+        }
         Ok(GrpcResponse::new(SendMessageResponse {
             id: request.id,
-            success,
+            success: true,
         }))
     }
 
@@ -2784,7 +2790,10 @@ impl BrowserIpc for BrowserService {
                 client.owner = true;
             }
         }
-        let mut messages = session.browser_messages.subscribe();
+        let (history, mut messages) = {
+            let history = session.message_history.lock().await;
+            (history.clone(), session.browser_messages.subscribe())
+        };
         {
             let _control = session.control_change.lock().await;
             let current_primary = session.primary_client_id.read().await.clone();
@@ -2805,18 +2814,33 @@ impl BrowserIpc for BrowserService {
             }
         }
         broadcast_participants(&session).await;
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(256);
         let sessions = self.state.sessions.clone();
         let client_events = self.state.client_events.clone();
         let stream_id = request.id.clone();
         let client_id = request.client_id.clone();
         let session_for_stream = session.clone();
         tokio::spawn(async move {
-            loop {
+            let mut closed = false;
+            for message in history {
+                let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
+                if !is_primary && message.request.contains("EndInvokeDotNet") {
+                    continue;
+                }
+                if tx.send(Ok(message)).await.is_err() {
+                    closed = true;
+                    break;
+                }
+            }
+            while !closed {
                 tokio::select! {
                     _ = tx.closed() => break,
                     message = messages.recv() => match message {
                         Ok(message) => {
+                            let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
+                            if !is_primary && message.request.contains("EndInvokeDotNet") {
+                                continue;
+                            }
                             if tx.send(Ok(message)).await.is_err() {
                                 break;
                             }
@@ -4087,14 +4111,25 @@ async fn wait_for_client(
         Ok(id) => id.to_string(),
         Err(_) => return text_response(StatusCode::BAD_REQUEST, "Invalid session id"),
     };
-    let session = state.sessions.read().await.get(&id).cloned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let session = loop {
+        if let Some(session) = state.sessions.read().await.get(&id).cloned()
+            && session.file_tx.read().await.is_some()
+        {
+            break Some(session);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let Some(session) = session else {
         if !remote_ticket_is_authenticated(&state, &headers) {
             return ticket_challenge(&state, &headers, &format!("/wait/{id}"));
         }
         return text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Waiting for the app to connect.",
+            StatusCode::REQUEST_TIMEOUT,
+            "Timed out waiting for the app to restart.",
         );
     };
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
@@ -4106,14 +4141,7 @@ async fn wait_for_client(
     {
         return session_access_denied(&state, &headers, &format!("/wait/{id}"));
     }
-    if session.file_tx.read().await.is_some() {
-        text_response(StatusCode::OK, "ready")
-    } else {
-        text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Waiting for the app's file stream.",
-        )
-    }
+    text_response(StatusCode::OK, "ready")
 }
 
 async fn start_app(
