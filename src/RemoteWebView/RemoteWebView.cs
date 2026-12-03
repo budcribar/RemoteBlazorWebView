@@ -92,57 +92,6 @@ namespace PeakSWC.RemoteWebView
 
         private uint PingIntervalSeconds {get;set;}
 
-        public static async Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri)
-        {
-            if (serverUri == null) return null;
-
-            Uri? _grpcBaseUri;
-   
-            try
-            {
-                var handler = new HttpClientHandler
-                {
-                    AutomaticDecompression = DecompressionMethods.GZip |
-                                DecompressionMethods.Deflate |
-                                DecompressionMethods.Brotli
-                };
-
-                var _httpClient = new HttpClient(handler);
-                var jsonResponse = await _httpClient.GetStringAsync($"{serverUri}grpcbaseuri");
-
-                // TODO wtf does this happen?
-                jsonResponse = jsonResponse.Replace("://:", "https://localhost:");
-
-                var json = JObject.Parse(jsonResponse);
-                if (json.TryGetValue("grpcBaseUri", out JToken? grpcBaseUriToken))
-                {
-                    string grpcBaseUri = grpcBaseUriToken?.ToString() ?? string.Empty;
-
-                    if (Uri.TryCreate(grpcBaseUri, UriKind.Absolute, out Uri? parsedUri))
-                    {
-                        _grpcBaseUri = parsedUri;
-                    }
-                    else
-                    {
-                        // Handle invalid URI
-                        _grpcBaseUri = serverUri; // Or some other fallback logic
-                    }
-                }
-
-                else
-                {
-                    _grpcBaseUri = serverUri;
-                }
-            }
-            catch (Exception)
-            {
-                _grpcBaseUri = serverUri;
-            }
-
-            return _grpcBaseUri;
-           
-        }
-
         private GrpcChannel? channel;
 
         // This session's own secret for its calls to the relay: sent with CreateWebView and, as the x-app-key header, with
@@ -153,7 +102,6 @@ namespace PeakSWC.RemoteWebView
         {
             // TODO Pass cts to other requests
             if (blazorWebView.ServerUri == null) return null;
-            if (blazorWebView.GrpcBaseUri == null) return null;
             PingIntervalSeconds = blazorWebView.PingIntervalSeconds;
 
             if (client == null)
@@ -169,7 +117,7 @@ namespace PeakSWC.RemoteWebView
                 }
                 // Wait for server to start
 
-                channel = GrpcChannel.ForAddress(blazorWebView.GrpcBaseUri,
+                channel = GrpcChannel.ForAddress(blazorWebView.ServerUri,
                     new GrpcChannelOptions
                     {
                         HttpHandler = new AppKeyHandler(appKey)
@@ -186,7 +134,7 @@ namespace PeakSWC.RemoteWebView
 
                 client = new WebViewIPC.WebViewIPCClient(channel);
 
-                logger.LogDebug(" Id: {Id} ServerUri: {ServerUri} GrpcBaseUri: {GrpcBaseUri} Markup: {Markup} PingInterval: {PingIntervalSeconds} Group:{Group} EnableMirrors:{EnableMirrors}", blazorWebView.Id, blazorWebView.ServerUri, blazorWebView.GrpcBaseUri, blazorWebView.Markup.Replace("\r\n", "").Replace(" ", ""), PingIntervalSeconds, blazorWebView.Group, blazorWebView.EnableMirrors);
+                logger.LogDebug(" Id: {Id} ServerUri: {ServerUri} Markup: {Markup} PingInterval: {PingIntervalSeconds} Group:{Group} EnableMirrors:{EnableMirrors}", blazorWebView.Id, blazorWebView.ServerUri, blazorWebView.Markup.Replace("\r\n", "").Replace(" ", ""), PingIntervalSeconds, blazorWebView.Group, blazorWebView.EnableMirrors);
                 var events = client.CreateWebView(new CreateWebViewRequest { Id = blazorWebView.Id.ToString(), HtmlHostPath = HostHtmlPath, Markup = blazorWebView.Markup, Group = blazorWebView.Group, HostName = Dns.GetHostName(), Pid = Environment.ProcessId, ProcessName = Process.GetCurrentProcess().ProcessName, EnableMirrors = blazorWebView.EnableMirrors, VoiceHostKey = (blazorWebView as IVoiceHost)?.VoiceHostKey ?? "", OwnerKey = blazorWebView.OwnerKey ?? "", ParticipantEvents = true, AppKey = appKey }, cancellationToken: cts.Token);
 
                 Exception? exception = ProcessBrowserMessages(blazorWebView, events).Result;

@@ -10,13 +10,12 @@ Install stable Rust for the host target, then:
 
 ```powershell
 cargo build --manifest-path rust/remote-webview-server/Cargo.toml --release
-$env:REMOTEWEBVIEW_HTTP_ADDR = "127.0.0.1:5080"
-$env:REMOTEWEBVIEW_GRPC_ADDR = "127.0.0.1:5081"
+$env:REMOTEWEBVIEW_HTTP_ADDR = "localhost:5001"
 $env:REMOTEWEBVIEW_USE_CLIENT_CACHE = "true"
 .\rust\remote-webview-server\target\release\remote-webview-server.exe
 ```
 
-The HTTP and native gRPC listeners use separate cleartext ports, matching the .NET embedded host's loopback setup. Configuration is via `REMOTEWEBVIEW_HTTP_ADDR`, `REMOTEWEBVIEW_GRPC_ADDR`, `REMOTEWEBVIEW_GRPC_PUBLIC_URI`, `REMOTEWEBVIEW_USE_CLIENT_CACHE`, `REMOTEWEBVIEW_USE_SERVER_CACHE`, `REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT`, and `CACHE_TIMEOUT_SECONDS` (default 600).
+HTTP/WebSockets, gRPC-Web, and native HTTP/2 gRPC are served on a single port (`REMOTEWEBVIEW_HTTP_ADDR`, default `127.0.0.1:5001`). Setting `REMOTEWEBVIEW_TLS_CERT_PATH` and `REMOTEWEBVIEW_TLS_KEY_PATH` (or `REMOTEWEBVIEW_TLS_CERT_PEM` and `REMOTEWEBVIEW_TLS_KEY_PEM`) enables TLS with ALPN `h2`/`http/1.1`. Additional configuration is via `REMOTEWEBVIEW_HTTP_PUBLIC_URI`, `REMOTEWEBVIEW_GRPC_PUBLIC_URI`, `REMOTEWEBVIEW_USE_CLIENT_CACHE`, `REMOTEWEBVIEW_USE_SERVER_CACHE`, `REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT`, and `CACHE_TIMEOUT_SECONDS` (default 600).
 
 ## Compare with .NET Native AOT
 

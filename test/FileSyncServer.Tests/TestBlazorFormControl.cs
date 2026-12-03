@@ -161,25 +161,6 @@ namespace FileSyncServer.Tests
         }
 
         [WindowsOnlyFact]
-        public void TestGrpcBaseUriPropertyLate()
-        {
-            var rootComponent = CreateRootComponent();
-            var webView = BlazorWebViewFormFactory.CreateBlazorComponent(rootComponent);
-            Assert.NotNull(webView);
-
-            Assert.Throws<ArgumentException>(() =>
-            {
-                BlazorWebViewFormFactory.MainForm?.Invoke(() =>
-                {
-                    webView.Id = Guid.NewGuid();
-                    webView.ServerUri = Utilities.HttpServerUri;
-                    webView.HostPage = @"wwwroot\index.html";
-                    webView.GrpcBaseUri = Utilities.GrpcServerUri;
-                });
-            });
-        }
-
-        [WindowsOnlyFact]
         public void TestServerUriPropertyLate()
         {
             var rootComponent = CreateRootComponent();
@@ -208,7 +189,6 @@ namespace FileSyncServer.Tests
             {
                 webView.Id = Guid.NewGuid();
                 webView.ServerUri = Utilities.HttpServerUri;
-                // webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.HostPage = @"wwwroot\index.html";
             });
@@ -227,7 +207,6 @@ namespace FileSyncServer.Tests
             {
                 webView.Id = Guid.NewGuid();
                 webView.ServerUri = Utilities.HttpServerUri;
-                webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.PingIntervalSeconds = 33;
                 webView.Group = "group";

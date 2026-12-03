@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Components.Web;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -45,7 +45,6 @@ namespace PeakSWC.RemoteWebView
             MainWindow.SetTop(100);
 
             MainWindow.ServerUri = serverUrl;
-            MainWindow.GrpcBaseUri = MainWindow.GetGrpcBaseUriAsync(serverUrl).Result;
             MainWindow.Id = id;
 
             MainWindow.RegisterCustomSchemeHandler(PhotinoWebViewManager.BlazorAppScheme, HandleWebRequest);

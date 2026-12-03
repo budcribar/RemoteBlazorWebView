@@ -446,7 +446,7 @@ public class ReconnectDisposeTests
             var id = Guid.NewGuid();
             var connected = new TaskCompletionSource<ClientRemote.ConnectedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
             var disconnected = new TaskCompletionSource<ClientRemote.DisconnectedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var view = new FakeBlazorWebView(id, host.Http1Url, host.Http2Url, connected, disconnected);
+            var view = new FakeBlazorWebView(id, host.Url, connected, disconnected);
             var remote = new ClientRemote.RemoteWebView(
                 view,
                 "wwwroot/index.html",
@@ -457,7 +457,7 @@ public class ReconnectDisposeTests
             var started = Task.Run(remote.Initialize);
             var finished = await Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds(20)));
             if (finished != started)
-                throw new TimeoutException($"Desktop client did not finish CreateWebView. Http1={host.Http1Url} Http2={host.Http2Url}");
+                throw new TimeoutException($"Desktop client did not finish CreateWebView. Url={host.Url}");
             await started;
             return new ConnectedClient(host, id.ToString(), remote, connected, disconnected);
         }
@@ -508,13 +508,11 @@ public class ReconnectDisposeTests
         public FakeBlazorWebView(
             Guid id,
             Uri serverUri,
-            Uri grpcBaseUri,
             TaskCompletionSource<ClientRemote.ConnectedEventArgs> connected,
             TaskCompletionSource<ClientRemote.DisconnectedEventArgs> disconnected)
         {
             Id = id;
             ServerUri = serverUri;
-            GrpcBaseUri = grpcBaseUri;
             _connected = connected;
             _disconnected = disconnected;
         }
@@ -525,7 +523,6 @@ public class ReconnectDisposeTests
         public event EventHandler<ClientRemote.ReadyToConnectEventArgs>? ReadyToConnect;
 
         public Uri? ServerUri { get; set; }
-        public Uri? GrpcBaseUri { get; set; }
         public string Group { get; set; } = "";
         public Guid Id { get; set; }
         public bool EnableMirrors { get; set; }
@@ -536,7 +533,6 @@ public class ReconnectDisposeTests
         public CoreWebView2CookieManager CookieManager =>
             throw new NotSupportedException("This test sends an empty cookie map, so the cookie manager is not used.");
 
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri) => Task.FromResult(GrpcBaseUri);
         public void Restart() { }
         public void NavigateToString(string htmlContent) { }
         public Task WaitForInitializationComplete() => Task.CompletedTask;
@@ -559,37 +555,22 @@ public class ReconnectDisposeTests
 
     private sealed class IpcHost : IAsyncDisposable
     {
-        private readonly WebApplication _health;
         private readonly WebApplication _grpc;
-        public Uri Http1Url { get; }
-        public Uri Http2Url { get; }
+        public Uri Url { get; }
         public ConcurrentDictionary<string, TaskCompletionSource<ServiceIpc.ServiceState>> States { get; }
 
         private IpcHost(
-            WebApplication health,
             WebApplication grpc,
-            Uri http1,
-            Uri http2,
+            Uri url,
             ConcurrentDictionary<string, TaskCompletionSource<ServiceIpc.ServiceState>> states)
         {
-            _health = health;
             _grpc = grpc;
-            Http1Url = http1;
-            Http2Url = http2;
+            Url = url;
             States = states;
         }
 
         public static async Task<IpcHost> StartAsync()
         {
-            // RemoteWebView's health probe is an HTTP/1.1 GET. .NET 11 cleartext Kestrel will not
-            // negotiate HTTP/2 on an Http1AndHttp2 endpoint, so gRPC gets its own HTTP/2 listener.
-            var healthBuilder = WebApplication.CreateBuilder();
-            healthBuilder.WebHost.UseUrls("http://127.0.0.1:0");
-            healthBuilder.Logging.SetMinimumLevel(LogLevel.Warning);
-            var health = healthBuilder.Build();
-            health.MapGet("/health", () => "OK");
-            await health.StartAsync();
-
             var states = new ConcurrentDictionary<string, TaskCompletionSource<ServiceIpc.ServiceState>>();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseUrls();
@@ -608,12 +589,12 @@ public class ReconnectDisposeTests
             builder.Services.AddSingleton<ServiceIpc.Services.ShutdownService>();
             builder.Services.AddSingleton<ServiceIpc.RemoteWebViewService>();
             var grpc = builder.Build();
+            grpc.MapGet("/health", () => "OK");
             grpc.MapGrpcService<ServiceIpc.RemoteWebViewService>();
             await grpc.StartAsync();
 
-            var http1 = new Uri(health.Urls.Single().TrimEnd('/') + "/");
-            var http2 = new Uri(grpc.Urls.Single().TrimEnd('/') + "/");
-            return new IpcHost(health, grpc, http1, http2, states);
+            var url = new Uri(grpc.Urls.Single().TrimEnd('/') + "/");
+            return new IpcHost(grpc, url, states);
         }
 
         public async Task<ServiceIpc.ServiceState> RequireStateAsync(string id)
@@ -626,7 +607,6 @@ public class ReconnectDisposeTests
         public async ValueTask DisposeAsync()
         {
             await _grpc.DisposeAsync();
-            await _health.DisposeAsync();
         }
     }
 }

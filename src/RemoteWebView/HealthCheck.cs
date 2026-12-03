@@ -28,7 +28,7 @@ namespace PeakSWC.RemoteWebView
                 return false;
             }
 
-            using var httpClient = new HttpClient();
+            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
             httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
             var timeout = TimeSpan.FromSeconds(timeoutSeconds);
@@ -43,11 +43,33 @@ namespace PeakSWC.RemoteWebView
                     if (response.IsSuccessStatusCode)
                     {
                         return true;
-                    }              
+                    }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
                 {
-                    Console.WriteLine($"Health check request failed: {ex.Message}. Retrying in {delay.Seconds} seconds...");
+                    if (uri.Scheme != Uri.UriSchemeHttp)
+                        Console.WriteLine($"Health check request failed: {ex.Message}. Retrying in {delay.Seconds} seconds...");
+                }
+
+                if (uri.Scheme == Uri.UriSchemeHttp)
+                {
+                    try
+                    {
+                        using var h2Request = new HttpRequestMessage(HttpMethod.Get, uri)
+                        {
+                            Version = System.Net.HttpVersion.Version20,
+                            VersionPolicy = HttpVersionPolicy.RequestVersionExact
+                        };
+                        using var h2Response = await httpClient.SendAsync(h2Request);
+                        if (h2Response.IsSuccessStatusCode)
+                        {
+                            return true;
+                        }
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
+                    {
+                        Console.WriteLine($"Health check request failed: {ex.Message}. Retrying in {delay.Seconds} seconds...");
+                    }
                 }
 
                 await Task.Delay(delay);

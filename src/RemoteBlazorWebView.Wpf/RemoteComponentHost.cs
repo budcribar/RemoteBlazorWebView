@@ -16,9 +16,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         /// <summary>The relay the app frames (e.g. an embedded RemoteWebViewServer's BaseUri).</summary>
         public required Uri ServerUri { get; init; }
 
-        /// <summary>The relay's gRPC address, when it isn't <see cref="ServerUri"/> (an embedded relay on plain HTTP has two ports).</summary>
-        public Uri? GrpcBaseUri { get; init; }
-
         /// <summary>The client id the app frames: &lt;ServerUri&gt;/&lt;Id&gt;.</summary>
         public required Guid Id { get; init; }
 
@@ -117,7 +114,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
                 {
                     Services = provider,
                     ServerUri = options.ServerUri,
-                    GrpcBaseUri = options.GrpcBaseUri ?? options.ServerUri,
                     Id = options.Id,
                     EnableMirrors = options.EnableMirrors,
                 };

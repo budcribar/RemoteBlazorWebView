@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebView.WebView2;
 using Microsoft.Extensions.FileProviders;
@@ -44,12 +44,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         typeMetadata: new PropertyMetadata(30U, OnPingIntervalSecondsPropertyChanged));
 
 
-        public static readonly DependencyProperty GrpcBaseUriProperty = DependencyProperty.Register(
-          name: nameof(GrpcBaseUri),
-          propertyType: typeof(Uri),
-          ownerType: typeof(BlazorWebView),
-          typeMetadata: new PropertyMetadata(OnGrpcBaseUriPropertyChanged));
-
         public static readonly DependencyProperty GroupProperty = DependencyProperty.Register(
                    name: nameof(Group),
                    propertyType: typeof(string),
@@ -73,12 +67,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         {
             get => (Uri?)GetValue(UriProperty);
             set => SetValue(UriProperty, value);
-        }
-
-        public Uri? GrpcBaseUri
-        {
-            get => (Uri?)GetValue(GrpcBaseUriProperty);
-            set => SetValue(GrpcBaseUriProperty, value);
         }
 
         public uint PingIntervalSeconds
@@ -112,10 +100,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
                 if (ServerUri != null && Id != Guid.Empty && string.IsNullOrEmpty(markup))
                     Markup = RemoteWebView.RemoteWebView.GenMarkup(ServerUri, Id);
 
-                // Default to the http server
-                if (GrpcBaseUri == null)
-                    GrpcBaseUri = ServerUri;
-
                 SetValue(HostPageProperty, value);
             }
         }
@@ -140,20 +124,12 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
             Logger.LogInformation("ServerUriPropertyChanged {e}", e.NewValue);
         }
 
-        private static void OnGrpcBaseUriPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) => ((BlazorWebView)d).OnGrpcBaseUriPropertyChanged(e);
-
         private static void OnPingIntervalSecondsPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) => ((BlazorWebView)d).OnPingIntervalSecondsPropertyChanged(e);
 
         private void OnPingIntervalSecondsPropertyChanged(DependencyPropertyChangedEventArgs e) {
             if (RequiredStartupPropertiesSet)
                 throw new ArgumentException("PingIntervalSeconds must be set before HostPage");
             Logger.LogInformation("PingIntervalSecondsPropertyChanged {e}", e.NewValue); 
-        }
-
-        private void OnGrpcBaseUriPropertyChanged(DependencyPropertyChangedEventArgs e) {
-            if (RequiredStartupPropertiesSet)
-                throw new ArgumentException("GrpcBaseUri must be set before HostPage");
-            Logger.LogInformation("GrpcBaseUriPropertyChanged {e}", e.NewValue); 
         }
 
         private static void OnIdPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) => ((BlazorWebView)d).OnIdPropertyChanged(e);
@@ -228,7 +204,7 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         }
 
         string IVoiceHost.VoiceHostKey =>
-            ServerUri?.Scheme == Uri.UriSchemeHttps && GrpcBaseUri?.Scheme == Uri.UriSchemeHttps
+            ServerUri?.Scheme == Uri.UriSchemeHttps
                 ? _voiceHostKey ?? string.Empty
                 : string.Empty;
 
@@ -340,8 +316,6 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
         /// <inheritdoc cref="IBlazorWebView.RestartWhenUnresponsive"/>
         public Action? RestartWhenUnresponsive { get; set; }
-
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri) => RemoteWebView.RemoteWebView.GetGrpcBaseUriAsync(serverUri);
 
         public void NavigateToString(string htmlContent) => WebViewManager.NavigateToString(htmlContent);
 

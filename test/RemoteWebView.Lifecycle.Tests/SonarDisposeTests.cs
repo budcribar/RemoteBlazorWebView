@@ -45,8 +45,6 @@ public class SonarDisposeTests
         public void FireRefreshed(ClientRemote.RefreshedEventArgs args) => Refreshed?.Invoke(this, args);
         public void FireReadyToConnect(ClientRemote.ReadyToConnectEventArgs args) => ReadyToConnect?.Invoke(this, args);
         public Uri? ServerUri { get; set; }
-        public Uri? GrpcBaseUri { get; set; }
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri) => Task.FromResult(serverUri);
         public string Group { get; set; } = "";
         public Guid Id { get; set; }
         public bool EnableMirrors { get; set; }

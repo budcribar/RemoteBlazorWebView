@@ -18,10 +18,6 @@ namespace PeakSWC.RemoteWebView
         /// <summary>Raises ParticipantsChanged on the control. The default does nothing (controls without the event).</summary>
         public void FireParticipantsChanged(ParticipantsChangedEventArgs args) { }
         public Uri? ServerUri { get; set; }
-
-        public Uri? GrpcBaseUri { get; set; }
-
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri);
         public string Group { get; set; }
         public Guid Id { get; set; }
         public bool EnableMirrors { get; set; }

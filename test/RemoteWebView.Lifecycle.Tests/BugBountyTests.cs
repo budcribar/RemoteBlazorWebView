@@ -2239,8 +2239,6 @@ public class BugBountyTests
         public void FireRefreshed(ClientRemote.RefreshedEventArgs args) => Refreshed?.Invoke(this, args);
         public void FireReadyToConnect(ClientRemote.ReadyToConnectEventArgs args) => ReadyToConnect?.Invoke(this, args);
         public Uri? ServerUri { get; set; } = new("https://localhost:5001/");
-        public Uri? GrpcBaseUri { get; set; } = new("https://localhost:5001/");
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri) => Task.FromResult(serverUri);
         public string Group { get; set; } = "";
         public Guid Id { get; set; } = Guid.NewGuid();
         public bool EnableMirrors { get; set; }

@@ -407,13 +407,12 @@ sealed class RunningServer : IAsyncDisposable
         else
         {
             start.Environment["REMOTEWEBVIEW_HTTP_ADDR"] = $"127.0.0.1:{httpPort}";
-            start.Environment["REMOTEWEBVIEW_GRPC_ADDR"] = $"127.0.0.1:{grpcPort}";
-            start.Environment["REMOTEWEBVIEW_GRPC_PUBLIC_URI"] = $"http://127.0.0.1:{grpcPort}";
             start.Environment["REMOTEWEBVIEW_USE_CLIENT_CACHE"] = clientCache.ToString();
         }
         var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {kind} server.");
         var stderrTask = Drain(process.StandardError);
-        string httpUrl = $"http://127.0.0.1:{httpPort}/", grpcUrl = $"http://127.0.0.1:{grpcPort}";
+        string httpUrl = $"http://127.0.0.1:{httpPort}/";
+        string grpcUrl = kind == "aot" ? $"http://127.0.0.1:{grpcPort}" : $"http://127.0.0.1:{httpPort}";
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };

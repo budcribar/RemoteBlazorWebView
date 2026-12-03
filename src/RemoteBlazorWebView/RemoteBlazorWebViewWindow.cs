@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components;
 using Microsoft.Web.WebView2.Core;
 using PeakSWC.RemoteWebView;
 using Photino.NET;
@@ -62,7 +62,6 @@ namespace PeakSWC.RemoteWebView
             }
         }
 
-        public Uri? GrpcBaseUri { get; set; }
         public uint PingIntervalSeconds { get; set; } = 30;
 
         public event EventHandler<ConnectedEventArgs>? Connected;
@@ -125,11 +124,6 @@ namespace PeakSWC.RemoteWebView
             await timeout.CancelAsync().ConfigureAwait(false);
             if (done != webViewReady.Task)
                 Debug.WriteLine("WebView2 did not report ready within 60s; continuing.");
-        }
-
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri)
-        {
-            return RemoteWebView.GetGrpcBaseUriAsync(serverUri);
         }
     }
 }

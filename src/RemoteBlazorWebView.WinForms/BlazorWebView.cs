@@ -24,29 +24,6 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
 
         public override IFileProvider CreateFileProvider(string contentRootDir) => RemoteWebView.RemoteWebView.CreateFileProvider(contentRootDir, HostPage);
 
-        private Uri? _grpcBaseUri;
-
-        /// <summary>
-        /// Uri of the RemoteWebView GRPC service.
-        /// This property must be set to a valid value for the Blazor components to start.
-        /// </summary>
-
-        [TypeConverter(typeof(UriTypeConverter))]
-        [Category("Behavior")]
-        [Description(@"Uri of the RemoteWebView GRPC service.")]
-        [DefaultValue(null)]
-        public Uri? GrpcBaseUri
-        {
-            get => _grpcBaseUri;
-            set
-            {
-                if (RequiredStartupPropertiesSet)
-                    throw new ArgumentException("GrpcBaseUri must be set before HostPage");
-                _grpcBaseUri = value;
-                Invalidate();
-            }
-        }
-
         private Uri? _serverUri;
 
         /// <summary>
@@ -245,10 +222,6 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
                 if (ServerUri != null && Id != Guid.Empty && string.IsNullOrEmpty(markup))
                     Markup = RemoteWebView.RemoteWebView.GenMarkup(ServerUri, Id);
 
-                // Default to the http server
-                if (GrpcBaseUri == null)
-                    GrpcBaseUri = ServerUri;
-
                 base.HostPage = value;  
             }
         }
@@ -267,8 +240,6 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
         [Browsable(false)]
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] // set in code, never by the designer
         public Action? RestartWhenUnresponsive { get; set; }
-
-        public Task<Uri?> GetGrpcBaseUriAsync(Uri? serverUri) => RemoteWebView.RemoteWebView.GetGrpcBaseUriAsync(serverUri);
 
         public void NavigateToString(string htmlContent) => WebViewManager.NavigateToString(htmlContent);
 

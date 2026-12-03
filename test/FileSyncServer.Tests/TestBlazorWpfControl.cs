@@ -171,27 +171,6 @@ namespace FileSyncServer.Tests
         }
 
         [WindowsOnlyFact]
-        public async Task TestGrpcBaseUriPropertyLate()
-        {
-            var rootComponent = CreateRootComponent();
-            var webView = await BlazorWebViewFactory.CreateBlazorComponent(rootComponent);
-            Assert.NotNull(webView);
-
-            var ex = await Assert.ThrowsAsync<ArgumentException>(async () =>
-            {
-                await Application.Current.Dispatcher.InvokeAsync(() =>
-                {
-                    webView.Id = Guid.NewGuid();
-                    webView.ServerUri = Utilities.HttpServerUri;
-                    webView.HostPage = @"wwwroot\index.html";
-                    webView.GrpcBaseUri = new Uri($"{Utilities.HttpServerUri.Scheme}://{Utilities.HttpServerUri.Host}:{Utilities.HttpServerUri.Port + 1}");
-                });
-            });
-
-            _output.WriteLine($"Caught expected exception: {ex.Message}");
-        }
-
-        [WindowsOnlyFact]
         public async Task TestServerUriPropertyLate()
         {
             var rootComponent = CreateRootComponent();
@@ -222,7 +201,6 @@ namespace FileSyncServer.Tests
             {
                 webView.Id = Guid.NewGuid();
                 webView.ServerUri = Utilities.HttpServerUri;
-                // webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.HostPage = @"wwwroot\index.html";
             });
@@ -241,7 +219,6 @@ namespace FileSyncServer.Tests
             {
                 webView.Id = Guid.NewGuid();
                 webView.ServerUri = Utilities.HttpServerUri;
-                webView.GrpcBaseUri = Utilities.GrpcServerUri;
                 webView.EnableMirrors = true;
                 webView.PingIntervalSeconds = 33;
                 webView.Group = "group";

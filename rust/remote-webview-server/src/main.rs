@@ -24,7 +24,7 @@ use sha2::Digest;
 use std::path::Path;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
-use tonic::{Request, Response as GrpcResponse, Status, Streaming, transport::Server};
+use tonic::{Request, Response as GrpcResponse, Status, Streaming};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Event as TraceEvent, Subscriber, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
@@ -3720,13 +3720,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("REMOTEWEBVIEW_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:5001".into());
     let bind_addrs = resolve_bind_addrs(&raw_http_addr)?;
     let primary_http_addr = bind_addrs[0];
-    let separate_grpc_addr = env::var("REMOTEWEBVIEW_GRPC_ADDR")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty() && v != raw_http_addr.trim())
-        .map(|v| v.parse::<SocketAddr>())
-        .transpose()?
-        .filter(|addr| *addr != primary_http_addr);
     let client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -3754,11 +3747,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_owned())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| match separate_grpc_addr {
-            Some(addr) => format!("http://{addr}"),
-            None => public_base_url
+        .unwrap_or_else(|| {
+            public_base_url
                 .clone()
-                .unwrap_or_else(|| default_public_uri.clone()),
+                .unwrap_or_else(|| default_public_uri.clone())
         });
     let process_metrics = (Instant::now(), process_metrics());
     let enrollment_keys = env::var("AGENT_ENROLLMENT_KEYS")
@@ -3954,20 +3946,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let actual_http = listeners[0].local_addr()?;
-    let actual_grpc_display = separate_grpc_addr
-        .map(|addr| format!("http://{addr}/"))
-        .unwrap_or_else(|| format!("{scheme}://{actual_http}/"));
+    let actual_url = format!("{scheme}://{actual_http}/");
     info!(
         http = %actual_http,
         scheme = %scheme,
-        grpc = %actual_grpc_display,
+        grpc = %actual_url,
         client_cache,
         server_cache,
         "Rust relay listening"
     );
-    println!(
-        "{{\"http\":\"{scheme}://{actual_http}/\",\"grpc\":\"{actual_grpc_display}\"}}"
-    );
+    println!("{{\"http\":\"{actual_url}\",\"grpc\":\"{actual_url}\"}}");
 
     for listener in listeners {
         let app = http_app.clone();
@@ -3977,39 +3965,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    if let Some(grpc_addr) = separate_grpc_addr {
-        let grpc_server = Server::builder()
-            .accept_http1(true)
-            .layer(grpc_web_cors())
-            .layer(tonic_web::GrpcWebLayer::new())
-            .add_service(WebViewIpcServer::new(WebViewService {
-                state: state.clone(),
-            }))
-            .add_service(BrowserIpcServer::new(BrowserService {
-                state: state.clone(),
-            }))
-            .add_service(ClientIpcServer::new(ClientService {
-                state: state.clone(),
-            }))
-            .add_service(FileWatcherIpcServer::new(FileWatcherService))
-            .add_service(agent::agent_hub_server::AgentHubServer::new(
-                AgentHubService {
-                    state: state.clone(),
-                },
-            ))
-            .add_service(agent::agent_admin_server::AgentAdminServer::new(
-                AgentAdminService {
-                    state: state.clone(),
-                },
-            ))
-            .serve(grpc_addr);
-        tokio::select! {
-            result = grpc_server => result?,
-            _ = tokio::signal::ctrl_c() => {}
-        }
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    let _ = tokio::signal::ctrl_c().await;
     Ok(())
 }
 
@@ -4769,20 +4725,32 @@ async fn mirror_page(
     if !session.in_use.load(std::sync::atomic::Ordering::Acquire)
         || session.file_tx.read().await.is_none()
     {
-        let mut response = text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!(
-                "{} on {} is waiting for its app page.",
-                session.process_name, session.host_name
-            ),
+        let waiting_for = if session.process_name.trim().is_empty()
+            || session.host_name.trim().is_empty()
+        {
+            "Waiting for the app to open on the PC".to_string()
+        } else {
+            format!(
+                "Waiting for <b>{}</b> to open on <b>{}</b>",
+                html_escape(&session.process_name),
+                html_escape(&session.host_name)
+            )
+        };
+        let html = format!(
+            "<!DOCTYPE html><html lang='en' style='height: 100%;'><head><title>Waiting...</title><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta http-equiv='refresh' content='3'></head><body style='margin:0; width:100%; height:100%; background-color:#f1f2f3; font-family:sans-serif;'><div id='waiting' role='status' style='padding-top:20vh; text-align:center; color:#333;'>{waiting_for}&hellip;<br><small>This page will connect by itself.</small></div></body></html>"
         );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return response;
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::RETRY_AFTER, "3")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| {
+                text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Waiting for the app to open on the PC.",
+                )
+            });
     }
     let _ = session
         .create_tx
