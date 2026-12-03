@@ -2338,9 +2338,22 @@ fn process_metrics() -> ProcessMetrics {
     let Some(process) = system.process(sysinfo::Pid::from_u32(std::process::id())) else {
         return ProcessMetrics::default();
     };
+    let peak_working_set = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<i64>()
+                    .ok()
+                    .map(|kb| kb.saturating_mul(1024))
+            })
+        })
+        .unwrap_or(0);
     ProcessMetrics {
         working_set: process.memory().min(i64::MAX as u64) as i64,
-        peak_working_set: 0,
+        peak_working_set,
         threads: process
             .tasks()
             .map(|tasks| tasks.len() as i32)
@@ -3522,7 +3535,15 @@ impl ClientIpc for ClientService {
                 .state
                 .server_cache
                 .load(std::sync::atomic::Ordering::Relaxed),
-            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            server_version: {
+                let commit = option_env!("RELAY_GIT_COMMIT").unwrap_or("unknown");
+                let short = &commit[..commit.len().min(7)];
+                if short.is_empty() || short == "unknown" {
+                    format!("Rust {}", env!("CARGO_PKG_VERSION"))
+                } else {
+                    format!("Rust {}+{}", env!("CARGO_PKG_VERSION"), short)
+                }
+            },
             ..Default::default()
         }))
     }
@@ -3951,7 +3972,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(grpc_web_cors());
 
     let http_app = Router::new()
-        .route("/health", get(|| async { "OK" }))
+        .route(
+            "/health",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from("OK"))
+                    .unwrap_or_else(|_| text_response(StatusCode::OK, "OK"))
+            }),
+        )
         .route("/favicon.ico", get(favicon))
         .route("/voice/client.js", get(voice_script))
         .route("/voice/{id}/host", get(voice_host_page))
