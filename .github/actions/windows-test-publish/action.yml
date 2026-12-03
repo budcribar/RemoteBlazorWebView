@@ -65,9 +65,11 @@ runs:
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
         $pfx = Join-Path $env:RUNNER_TEMP 'aspnet-devcert.pfx'
+        $pem = Join-Path ([IO.Path]::GetTempPath()) 'rbwv-rust-devcert.pem'
         dotnet dev-certs https -ep $pfx -p placeholder
+        dotnet dev-certs https -ep $pem --format Pem --no-password
         $password = ConvertTo-SecureString placeholder -Force -AsPlainText
-        Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My | Out-Null
+        Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My -Exportable | Out-Null
         Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
         $thumbprint = (Get-PfxData -FilePath $pfx -Password $password).EndEntityCertificates[0].Thumbprint
         $trusted = Get-ChildItem Cert:\LocalMachine\Root | Where-Object Thumbprint -eq $thumbprint

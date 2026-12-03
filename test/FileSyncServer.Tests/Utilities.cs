@@ -170,6 +170,7 @@ namespace FileSyncServer.Tests
         {
             using var handler = CreateHttpClientHandler();
             using var httpClient = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
+            Exception? lastError = null;
             for (int i = 0; i < 200; i++)
             {
                 try
@@ -191,12 +192,16 @@ namespace FileSyncServer.Tests
                     using var resp = httpClient.GetAsync($"{HttpServerUrl}/health").GetAwaiter().GetResult();
                     if (resp.IsSuccessStatusCode)
                         return;
+                    lastError = new HttpRequestException($"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
                 Thread.Sleep(100);
             }
 
-            throw new TimeoutException($"{ServerProcessName} did not answer {HttpServerUrl}/health within 20s after the previous server exited.");
+            throw new TimeoutException($"{ServerProcessName} did not answer {HttpServerUrl}/health within 20s after the previous server exited. Last error: {lastError}");
         }
 
         public static Process StartCsharpServer()
