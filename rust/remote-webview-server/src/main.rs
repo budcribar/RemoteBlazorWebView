@@ -4099,7 +4099,12 @@ async fn serve_unified_listener(
             let mut builder = hyper_util::server::conn::auto::Builder::new(
                 hyper_util::rt::TokioExecutor::new(),
             );
-            builder.http2().enable_connect_protocol();
+            builder
+                .http2()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(60))
+                .enable_connect_protocol();
             if let Some(acceptor) = acceptor {
                 match acceptor.accept(stream).await {
                     Ok(tls_stream) => {
