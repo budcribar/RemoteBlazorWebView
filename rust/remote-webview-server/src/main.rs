@@ -5049,7 +5049,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/{id}", get(root_page))
         .route("/{id}/{*path}", get(serve_file))
         .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
-        .fallback(serve_file_referer_fallback)
         .with_state(state.clone())
         .merge(grpc_router);
 
@@ -5323,26 +5322,6 @@ fn extract_session_id_from_referer(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
-}
-
-async fn serve_file_referer_fallback(
-    State(state): State<AppState>,
-    method: axum::http::Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-) -> Response<Body> {
-    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
-        return text_response(StatusCode::NOT_FOUND, "Not found");
-    }
-    let Some(id) = extract_session_id_from_referer(&headers) else {
-        return text_response(StatusCode::NOT_FOUND, "Not found");
-    };
-    let path = uri.path().trim_start_matches('/').to_owned();
-    if path.is_empty() {
-        return text_response(StatusCode::NOT_FOUND, "Not found");
-    }
-    let raw_query = uri.query().unwrap_or("").to_owned();
-    serve_file_path(state, id, path, raw_query, headers, None).await
 }
 
 async fn grpc_base_uri(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
@@ -5899,6 +5878,17 @@ async fn root_page(
     headers: HeaderMap,
 ) -> Response<Body> {
     let Ok(parsed) = Uuid::parse_str(&id) else {
+        if let Some(ref_id) = extract_session_id_from_referer(&headers) {
+            return serve_file_path(
+                state,
+                ref_id,
+                id,
+                raw_query.unwrap_or_default(),
+                headers,
+                None,
+            )
+            .await;
+        }
         return text_response(StatusCode::BAD_REQUEST, "Invalid session id");
     };
     let id = parsed.to_string();
@@ -6202,6 +6192,19 @@ async fn serve_file(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response<Body> {
+    if Uuid::parse_str(&id).is_err() {
+        if let Some(ref_id) = extract_session_id_from_referer(&headers) {
+            return serve_file_path(
+                state,
+                ref_id,
+                format!("{id}/{path}"),
+                raw_query.unwrap_or_default(),
+                headers,
+                None,
+            )
+            .await;
+        }
+    }
     if !path.contains('/') && path.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return nested_refresh(
             state,
