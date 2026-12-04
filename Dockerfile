@@ -3,7 +3,7 @@
 # To fall back to the .NET 11 Native AOT relay, switch dockerfilePath to Dockerfile.dotnet in railway.json.
 FROM rust:slim-bookworm AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY icons/ icons/
@@ -24,7 +24,7 @@ RUN sha="$RAILWAY_GIT_COMMIT_SHA"; \
     fi; \
     echo "Rust relay commit: ${sha:-unknown}"; \
     RAILWAY_GIT_COMMIT_SHA="${sha:-unknown}" \
-      cargo build --release --manifest-path rust/remote-webview-server/Cargo.toml
+      cargo build --locked --release --manifest-path rust/remote-webview-server/Cargo.toml
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 WORKDIR /app
