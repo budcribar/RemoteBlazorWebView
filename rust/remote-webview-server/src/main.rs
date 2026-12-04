@@ -548,13 +548,13 @@ async fn browser_call_allowed(
     }
     if let Some(owner_token) = owner_token {
         let expected = session.owner_token.read().await;
-        if !expected.is_empty() && constant_time_eq(expected.as_bytes(), owner_token.as_bytes()) {
+        if secret_matches(&expected, owner_token) {
             return true;
         }
     }
     if let Some(cookie) = cookie_value_from_metadata(metadata, &format!("rbwv-owner-{}", session.id)) {
         let expected = session.owner_token.read().await;
-        if !expected.is_empty() && constant_time_eq(expected.as_bytes(), cookie.as_bytes()) {
+        if secret_matches(&expected, &cookie) {
             return true;
         }
     }
@@ -2914,6 +2914,10 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+fn secret_matches(expected: &str, presented: &str) -> bool {
+    !expected.is_empty() && constant_time_eq(expected.as_bytes(), presented.as_bytes())
+}
+
 fn normalize_agent_architecture(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "x64" | "arm64" | "x86" => value.trim().to_ascii_lowercase(),
@@ -3617,7 +3621,7 @@ impl BrowserIpc for BrowserService {
         let is_owner = request.is_owner
             && (session.owner_key.is_empty() || {
                 let expected = session.owner_token.read().await;
-                !expected.is_empty() && request.owner_token == *expected
+                secret_matches(&expected, &request.owner_token)
             });
         if is_owner {
             *session.owner_client_id.write().await = request.client_id.clone();
@@ -3796,9 +3800,7 @@ impl BrowserIpc for BrowserService {
                 )
                 .is_some_and(|cookie| {
                     let expected = session.owner_token.try_read();
-                    expected.is_ok_and(|tok| {
-                        !tok.is_empty() && constant_time_eq(tok.as_bytes(), cookie.as_bytes())
-                    })
+                    expected.is_ok_and(|tok| secret_matches(&tok, &cookie))
                 });
                 let caller_matches = ticket_payload
                     .as_ref()
@@ -5598,7 +5600,7 @@ async fn wait_for_client(
     let owner_token = session.owner_token.read().await.clone();
     if !owner_cookie
         .as_deref()
-        .is_some_and(|value| value == owner_token)
+        .is_some_and(|value| secret_matches(&owner_token, value))
         && !remote_ticket_allows_session(&state, &headers, &session.group)
     {
         return session_access_denied(&state, &headers, &format!("/wait/{id}"));
@@ -5640,7 +5642,7 @@ async fn start_app(
     let owner_key_matches = is_owner_role
         && query
             .get("key")
-            .is_some_and(|key| key == &session.owner_key);
+            .is_some_and(|key| secret_matches(&session.owner_key, key));
     if !session.owner_key.is_empty() && is_owner_role && !owner_key_matches {
         return text_response(
             StatusCode::FORBIDDEN,
@@ -5651,7 +5653,9 @@ async fn start_app(
     let token = session.owner_token.read().await.clone();
     let owner_request = (session.owner_key.is_empty() && is_owner_role)
         || owner_key_matches
-        || owner_cookie.as_deref().is_some_and(|value| value == token);
+        || owner_cookie
+            .as_deref()
+            .is_some_and(|value| secret_matches(&token, value));
     if owner_request {
         session
             .owner_holds_app
@@ -5767,12 +5771,12 @@ async fn nested_refresh(
     let owner_key_matches = owner_role
         && query
             .get("key")
-            .is_some_and(|key| key == &session.owner_key);
+            .is_some_and(|key| secret_matches(&session.owner_key, key));
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
     let owner_token = session.owner_token.read().await.clone();
     let has_owner_cookie = owner_cookie
         .as_deref()
-        .is_some_and(|value| value == owner_token);
+        .is_some_and(|value| secret_matches(&owner_token, value));
     let owner_request =
         (session.owner_key.is_empty() && owner_role) || owner_key_matches || has_owner_cookie;
     if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
@@ -5913,14 +5917,14 @@ async fn root_page(
     let owner_key_matches = owner_role
         && query
             .get("key")
-            .is_some_and(|key| constant_time_eq(key.as_bytes(), session.owner_key.as_bytes()));
+            .is_some_and(|key| secret_matches(&session.owner_key, key));
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
     let token = session.owner_token.read().await.clone();
     let owner_request = (session.owner_key.is_empty() && owner_role)
         || owner_key_matches
         || owner_cookie
             .as_deref()
-            .is_some_and(|value| constant_time_eq(value.as_bytes(), token.as_bytes()));
+            .is_some_and(|value| secret_matches(&token, value));
     if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
         return session_access_denied(&state, &headers, &format!("/{id}"));
     }
@@ -6081,7 +6085,7 @@ async fn mirror_page(
     let owner_token = session.owner_token.read().await.clone();
     if !owner_cookie
         .as_deref()
-        .is_some_and(|value| constant_time_eq(value.as_bytes(), owner_token.as_bytes()))
+        .is_some_and(|value| secret_matches(&owner_token, value))
         && !remote_ticket_allows_session(&state, &headers, &session.group)
     {
         return session_access_denied(&state, &headers, &format!("/mirror/{id}"));
@@ -6252,7 +6256,7 @@ async fn serve_file_path(
     let owner_token = session.owner_token.read().await.clone();
     if !owner_cookie
         .as_deref()
-        .is_some_and(|value| value == owner_token)
+        .is_some_and(|value| secret_matches(&owner_token, value))
         && !remote_ticket_allows_session(&state, &headers, &session.group)
     {
         return session_access_denied(&state, &headers, &format!("/{id}/{raw_path}"));
@@ -6627,6 +6631,14 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"Secret"));
         assert!(!constant_time_eq(b"secret", b"secret1"));
+    }
+
+    #[test]
+    fn secret_matches_rejects_empty_and_requires_exact_secret() {
+        assert!(secret_matches("secret", "secret"));
+        assert!(!secret_matches("secret", "Secret"));
+        assert!(!secret_matches("secret", "secret1"));
+        assert!(!secret_matches("", ""));
     }
 }
 
