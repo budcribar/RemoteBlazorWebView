@@ -74,6 +74,7 @@ struct BrowserClient {
     owner: bool,
     join_order: u64,
     user_name: String,
+    active_streams: usize,
 }
 
 struct Session {
@@ -103,6 +104,9 @@ struct Session {
     primary_client_id: RwLock<String>,
     owner_control_initialized: std::sync::atomic::AtomicBool,
     restart_requested: std::sync::atomic::AtomicBool,
+    refresh_armed: std::sync::atomic::AtomicBool,
+    captured_cookies: RwLock<String>,
+    controller_user_id: RwLock<Option<String>>,
     closed_tx: tokio::sync::watch::Sender<bool>,
     lent_by: RwLock<String>,
     control_change: Mutex<()>,
@@ -329,6 +333,9 @@ struct AppState {
     uninstall_state: Arc<Mutex<AgentUninstallState>>,
     uninstall_events: tokio::sync::broadcast::Sender<()>,
     tls_enabled: bool,
+    ping_interval: Duration,
+    session_controllers: Arc<Mutex<HashMap<String, (Instant, String)>>>,
+    shutdown_reasons: Arc<Mutex<HashMap<String, (Instant, String)>>>,
 }
 
 struct AgentRecord {
@@ -525,7 +532,7 @@ fn remote_ticket_allows_session(state: &AppState, headers: &HeaderMap, group: &s
         return false;
     };
     read_remote_ticket(&ticket, secret)
-        .is_some_and(|payload| payload.groups.iter().any(|allowed| allowed == group || allowed == "*"))
+        .is_some_and(|payload| payload.groups.iter().any(|allowed| allowed == group))
 }
 
 async fn browser_call_allowed(
@@ -574,10 +581,7 @@ async fn browser_call_allowed(
     else {
         return false;
     };
-    payload
-        .groups
-        .iter()
-        .any(|group| group == &session.group || group == "*")
+    payload.groups.iter().any(|group| group == &session.group)
 }
 
 fn remote_ticket_is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
@@ -915,6 +919,15 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::StartSessionRequest>,
     ) -> Result<GrpcResponse<agent::StartSessionResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let requester_user_id = remote_ticket_from_metadata(request.metadata())
+            .and_then(|ticket| {
+                self.state
+                    .ticket_secret
+                    .as_deref()
+                    .and_then(|secret| read_remote_ticket(&ticket, secret))
+            })
+            .map(|payload| payload.oid)
+            .filter(|oid| !oid.trim().is_empty());
         let admin_key_valid = access.admin_key_valid;
         let request = request.into_inner();
         if request.machine_id.trim().is_empty() {
@@ -1035,6 +1048,12 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             },
         );
         drop(launches);
+        if let Some(uid) = requester_user_id {
+            let mut controllers = self.state.session_controllers.lock().await;
+            let now = Instant::now();
+            controllers.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(600));
+            controllers.insert(session_id.clone(), (now, uid));
+        }
         self.state.launch_events.send(()).ok();
         if commands
             .send(agent::HubCommand {
@@ -1282,7 +1301,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let admin_key_valid = access.admin_key_valid;
         if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
         {
-            return Err(Status::failed_precondition(
+            return Err(Status::permission_denied(
                 "RPCD updates need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
             ));
         }
@@ -1572,7 +1591,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let admin_key_valid = access.admin_key_valid;
         if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
         {
-            return Err(Status::failed_precondition(
+            return Err(Status::permission_denied(
                 "RPCD uninstalls need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
             ));
         }
@@ -2775,9 +2794,49 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
     }
 }
 
+async fn record_shutdown_reason(state: &AppState, id: &str, reason: &str) {
+    let mut reasons = state.shutdown_reasons.lock().await;
+    let now = Instant::now();
+    reasons.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(900));
+    reasons.insert(id.to_owned(), (now, reason.to_owned()));
+}
+
 async fn shutdown_session(state: &AppState, id: &str) {
-    let removed = state.sessions.write().await.remove(id);
+    shutdown_session_inner(state, id, None, "shutdown").await;
+}
+
+async fn shutdown_session_if_current(
+    state: &AppState,
+    id: &str,
+    expected: &Arc<Session>,
+    reason: &str,
+) {
+    shutdown_session_inner(state, id, Some(expected), reason).await;
+}
+
+async fn shutdown_session_inner(
+    state: &AppState,
+    id: &str,
+    expected: Option<&Arc<Session>>,
+    reason: &str,
+) {
+    let removed = {
+        let mut sessions = state.sessions.write().await;
+        if let Some(expected) = expected {
+            if sessions
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+            {
+                sessions.remove(id)
+            } else {
+                None
+            }
+        } else {
+            sessions.remove(id)
+        }
+    };
     if let Some(session) = removed {
+        record_shutdown_reason(state, id, reason).await;
         let _ = session
             .create_tx
             .send(Ok(WebMessageResponse {
@@ -3148,6 +3207,12 @@ impl WebViewIpc for WebViewService {
                 _ => {}
             }
         }
+        let pinned_controller = {
+            let mut controllers = self.state.session_controllers.lock().await;
+            let now = Instant::now();
+            controllers.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(600));
+            controllers.get(&id).map(|(_, uid)| uid.clone())
+        };
         let (tx, rx) = mpsc::channel(32);
         let (browser_messages, _) = tokio::sync::broadcast::channel(1024);
         let session = Arc::new(Session {
@@ -3181,6 +3246,9 @@ impl WebViewIpc for WebViewService {
             primary_client_id: RwLock::new(String::new()),
             owner_control_initialized: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
+            refresh_armed: std::sync::atomic::AtomicBool::new(false),
+            captured_cookies: RwLock::new("{}".to_owned()),
+            controller_user_id: RwLock::new(pinned_controller),
             closed_tx: tokio::sync::watch::channel(false).0,
             lent_by: RwLock::new(String::new()),
             control_change: Mutex::new(()),
@@ -3217,27 +3285,6 @@ impl WebViewIpc for WebViewService {
         .await
         .map_err(|_| Status::cancelled("session registration was cancelled"))?;
 
-        let sessions = self.state.sessions.clone();
-        let client_events = self.state.client_events.clone();
-        let stream_id = id.clone();
-        tokio::spawn(async move {
-            tx.closed().await;
-            let mut sessions = sessions.write().await;
-            let removed = if sessions
-                .get(&stream_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &session))
-            {
-                sessions.remove(&stream_id);
-                true
-            } else {
-                false
-            };
-            drop(sessions);
-            let _ = session.closed_tx.send(true);
-            if removed {
-                let _ = client_events.send(());
-            }
-        });
         info!(session_id = %id, "session registered");
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -3292,7 +3339,13 @@ impl WebViewIpc for WebViewService {
                     }
                 }
             }
-            shutdown_session(&state_close, &session_reader.id).await;
+            shutdown_session_if_current(
+                &state_close,
+                &session_reader.id,
+                &session_reader,
+                "file-stream-closed",
+            )
+            .await;
             *session_reader.file_tx.write().await = None;
             session_reader.pending.lock().await.clear();
             info!(session_id = %session_reader.id, "file stream disconnected");
@@ -3326,8 +3379,10 @@ impl WebViewIpc for WebViewService {
             request: request.message,
         };
         {
-            let mut history = session.message_history.lock().await;
-            history.push(message.clone());
+            if session.enable_mirrors && !message.request.starts_with("EndInvokeDotNet") {
+                let mut history = session.message_history.lock().await;
+                history.push(message.clone());
+            }
             let _ = session.browser_messages.send(message);
         }
         Ok(GrpcResponse::new(SendMessageResponse {
@@ -3395,6 +3450,8 @@ impl WebViewIpc for WebViewService {
         let state = self.state.clone();
         tokio::spawn(async move {
             let mut bound_id: Option<String> = None;
+            let mut bound_session: Option<Arc<Session>> = None;
+            let mut closed_rx: Option<tokio::sync::watch::Receiver<bool>> = None;
             let ping_timeout = Duration::from_secs(60);
             loop {
                 let next_msg = tokio::time::timeout(ping_timeout, inbound.message()).await;
@@ -3419,7 +3476,9 @@ impl WebViewIpc for WebViewService {
                         break;
                     }
                 } else {
-                    let Some(session) = state.sessions.read().await.get(&message.id).cloned() else {
+                    let Some(session) =
+                        wait_for_session(&state, &message.id, Duration::from_secs(60)).await
+                    else {
                         let _ = tx
                             .send(Err(Status::not_found("Session not found.")))
                             .await;
@@ -3440,7 +3499,33 @@ impl WebViewIpc for WebViewService {
                             .ping_active
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    closed_rx = Some(session.closed_tx.subscribe());
+                    bound_session = Some(session);
                     bound_id = Some(message.id.clone());
+                }
+                if let Some(ref mut rx_closed) = closed_rx {
+                    if *rx_closed.borrow() {
+                        let _ = tx
+                            .send(Ok(PingMessageResponse {
+                                id: message.id,
+                                cancelled: true,
+                            }))
+                            .await;
+                        break;
+                    }
+                    let interval = state.ping_interval;
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = rx_closed.changed() => {
+                            let _ = tx
+                                .send(Ok(PingMessageResponse {
+                                    id: message.id,
+                                    cancelled: true,
+                                }))
+                                .await;
+                            break;
+                        }
+                    }
                 }
                 let response = PingMessageResponse {
                     id: message.id,
@@ -3450,13 +3535,11 @@ impl WebViewIpc for WebViewService {
                     break;
                 }
             }
-            if let Some(id) = bound_id {
-                if let Some(session) = state.sessions.read().await.get(&id).cloned() {
-                    session
-                        .ping_active
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-                shutdown_session(&state, &id).await;
+            if let (Some(id), Some(session)) = (bound_id, bound_session) {
+                session
+                    .ping_active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                shutdown_session_if_current(&state, &id, &session, "ping-ended").await;
             }
         });
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
@@ -3477,13 +3560,8 @@ impl BrowserIpc for BrowserService {
     ) -> Result<GrpcResponse<Self::ReceiveMessageStream>, Status> {
         let metadata = request.metadata().clone();
         let request = request.into_inner();
-        let session = self
-            .state
-            .sessions
-            .read()
+        let session = wait_for_session(&self.state, &request.id, Duration::from_secs(60))
             .await
-            .get(&request.id)
-            .cloned()
             .ok_or_else(|| Status::not_found("Session not found"))?;
         if !browser_call_allowed(
             &self.state,
@@ -3517,9 +3595,8 @@ impl BrowserIpc for BrowserService {
                 .get(&request.client_id)
                 .is_some_and(|c| c.key != request.client_key)
             {
-                return Err(Status::permission_denied(
-                    "ClientId is already connected with another key",
-                ));
+                let (_tx, rx) = mpsc::channel(1);
+                return Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))));
             }
             let entry = clients
                 .entry(request.client_id.clone())
@@ -3530,7 +3607,9 @@ impl BrowserIpc for BrowserService {
                         .next_join_order
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     user_name: signed_in_name.clone(),
+                    active_streams: 0,
                 });
+            entry.active_streams += 1;
             if entry.user_name.is_empty() && !signed_in_name.is_empty() {
                 entry.user_name = signed_in_name;
             }
@@ -3547,10 +3626,15 @@ impl BrowserIpc for BrowserService {
             }
         }
         let (history, mut messages) = {
-            let history = session.message_history.lock().await;
-            let mut snapshot = history.clone();
-            if let Some(scroll) = session.latest_scroll.lock().await.clone() {
-                snapshot.push(scroll);
+            let mut snapshot = if session.enable_mirrors {
+                session.message_history.lock().await.clone()
+            } else {
+                Vec::new()
+            };
+            if session.enable_mirrors {
+                if let Some(scroll) = session.latest_scroll.lock().await.clone() {
+                    snapshot.push(scroll);
+                }
             }
             (snapshot, session.browser_messages.subscribe())
         };
@@ -3569,15 +3653,11 @@ impl BrowserIpc for BrowserService {
                 } else {
                     set_primary(&session, &request.client_id).await;
                 }
-            } else if current_primary.is_empty() {
-                // Initial control comes from the first attached stream, never from a page-supplied isPrimary bit.
-                *session.primary_client_id.write().await = request.client_id.clone();
             }
         }
         broadcast_participants(&session).await;
         let (tx, rx) = mpsc::channel(256);
-        let sessions = self.state.sessions.clone();
-        let client_events = self.state.client_events.clone();
+        let state_for_stream = self.state.clone();
         let stream_id = request.id.clone();
         let client_id = request.client_id.clone();
         let session_for_stream = session.clone();
@@ -3588,7 +3668,7 @@ impl BrowserIpc for BrowserService {
                     break;
                 }
                 let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
-                if !is_primary && message.request.contains("EndInvokeDotNet") {
+                if !is_primary && (!session_for_stream.enable_mirrors || message.request.contains("EndInvokeDotNet")) {
                     continue;
                 }
                 if tx.send(Ok(message)).await.is_err() {
@@ -3607,7 +3687,10 @@ impl BrowserIpc for BrowserService {
                     message = messages.recv() => match message {
                         Ok(message) => {
                             let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
-                            if !is_primary && message.request.contains("EndInvokeDotNet") {
+                            let is_control_event = message.request.starts_with("primaryChanged:")
+                                || message.request.starts_with("participants:")
+                                || message.request.starts_with("restarting:");
+                            if !is_primary && !is_control_event && (!session_for_stream.enable_mirrors || message.request.contains("EndInvokeDotNet")) {
                                 continue;
                             }
                             if tx.send(Ok(message)).await.is_err() {
@@ -3619,31 +3702,47 @@ impl BrowserIpc for BrowserService {
                     }
                 }
             }
-            let mut clients = session_for_stream.clients.lock().await;
-            clients.remove(&client_id);
-            drop(clients);
-            if *session_for_stream.closed_tx.borrow() {
+            let remaining_streams = {
+                let mut clients = session_for_stream.clients.lock().await;
+                if let Some(entry) = clients.get_mut(&client_id) {
+                    entry.active_streams = entry.active_streams.saturating_sub(1);
+                    entry.active_streams
+                } else {
+                    0
+                }
+            };
+            if remaining_streams > 0 {
                 return;
             }
             let was_primary = *session_for_stream.primary_client_id.read().await == client_id;
             let owner = session_for_stream.owner_client_id.read().await.clone();
+            {
+                let mut clients = session_for_stream.clients.lock().await;
+                if !was_primary && owner != client_id {
+                    clients.remove(&client_id);
+                }
+            }
+            if *session_for_stream.closed_tx.borrow() {
+                return;
+            }
             if was_primary
                 && !owner.is_empty()
-                && session_for_stream.clients.lock().await.contains_key(&owner)
+                && session_for_stream
+                    .clients
+                    .lock()
+                    .await
+                    .get(&owner)
+                    .is_some_and(|c| c.active_streams > 0)
             {
                 set_primary(&session_for_stream, &owner).await;
             } else if was_primary {
-                let _ = session_for_stream
-                    .create_tx
-                    .send(Ok(WebMessageResponse {
-                        response: "shutdown:".into(),
-                        url: String::new(),
-                        cookies: String::new(),
-                    }))
-                    .await;
-                sessions.write().await.remove(&stream_id);
-                let _ = session_for_stream.closed_tx.send(true);
-                let _ = client_events.send(());
+                shutdown_session_if_current(
+                    &state_for_stream,
+                    &stream_id,
+                    &session_for_stream,
+                    "primary-disconnected",
+                )
+                .await;
             }
             broadcast_participants(&session_for_stream).await;
         });
@@ -3660,14 +3759,27 @@ impl BrowserIpc for BrowserService {
             .unwrap_or_else(|| "127.0.0.1".into());
         let metadata = request.metadata().clone();
         let request = request.into_inner();
-        let session = self.state.sessions.read().await.get(&request.id).cloned();
+        let session = if request.is_primary && request.sequence == 1 {
+            wait_for_session(&self.state, &request.id, Duration::from_secs(60)).await
+        } else {
+            self.state.sessions.read().await.get(&request.id).cloned()
+        };
         let Some(session) = session else {
             return Ok(GrpcResponse::new(SendMessageResponse {
                 id: request.id,
                 success: false,
             }));
         };
-        if request.is_primary && session.primary_client_id.read().await.is_empty() {
+        let ticket_payload = remote_ticket_from_metadata(&metadata).and_then(|ticket| {
+            self.state
+                .ticket_secret
+                .as_deref()
+                .and_then(|secret| read_remote_ticket(&ticket, secret))
+        });
+        if request.is_primary
+            && request.sequence == 1
+            && session.primary_client_id.read().await.is_empty()
+        {
             if request.client_id.trim().is_empty()
                 || !browser_call_allowed(&self.state, &metadata, &session, None, None, None).await
             {
@@ -3675,6 +3787,28 @@ impl BrowserIpc for BrowserService {
                     id: request.id,
                     success: false,
                 }));
+            }
+            let pinned_controller = session.controller_user_id.read().await.clone();
+            if let Some(ref pinned_uid) = pinned_controller {
+                let owner_cookie_valid = cookie_value_from_metadata(
+                    &metadata,
+                    &format!("rbwv-owner-{}", session.id),
+                )
+                .is_some_and(|cookie| {
+                    let expected = session.owner_token.try_read();
+                    expected.is_ok_and(|tok| {
+                        !tok.is_empty() && constant_time_eq(tok.as_bytes(), cookie.as_bytes())
+                    })
+                });
+                let caller_matches = ticket_payload
+                    .as_ref()
+                    .is_some_and(|p| p.oid == *pinned_uid);
+                if !caller_matches && !owner_cookie_valid {
+                    return Ok(GrpcResponse::new(SendMessageResponse {
+                        id: request.id,
+                        success: false,
+                    }));
+                }
             }
             let _control = session.control_change.lock().await;
             if session.primary_client_id.read().await.is_empty() {
@@ -3688,7 +3822,11 @@ impl BrowserIpc for BrowserService {
                         success: false,
                     }));
                 }
-                clients
+                let display_name = ticket_payload
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let entry = clients
                     .entry(request.client_id.clone())
                     .or_insert_with(|| BrowserClient {
                         key: request.client_key.clone(),
@@ -3696,10 +3834,24 @@ impl BrowserIpc for BrowserService {
                         join_order: session
                             .next_join_order
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                        user_name: String::new(),
+                        user_name: display_name.clone(),
+                        active_streams: 0,
                     });
+                if entry.user_name.is_empty() && !display_name.is_empty() {
+                    entry.user_name = display_name;
+                }
                 drop(clients);
                 *session.primary_client_id.write().await = request.client_id.clone();
+                if let Some(ref payload) = ticket_payload {
+                    if !payload.oid.trim().is_empty() {
+                        *session.controller_user_id.write().await = Some(payload.oid.clone());
+                        let mut controllers = self.state.session_controllers.lock().await;
+                        let now = Instant::now();
+                        controllers
+                            .retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(600));
+                        controllers.insert(session.id.clone(), (now, payload.oid.clone()));
+                    }
+                }
                 broadcast_participants(&session).await;
             }
         }
@@ -3753,9 +3905,28 @@ impl BrowserIpc for BrowserService {
                 let _ = session.browser_messages.send(scroll);
             } else {
                 if message.message == "connected:" {
-                    message.message = format!("connected:{remote_ip}|");
-                    if self.state.authorization_enabled && !message.cookies.is_empty() {
-                        message.cookies = filter_cookies_for_client(&message.cookies);
+                    let display_name = session
+                        .clients
+                        .lock()
+                        .await
+                        .get(&message.client_id)
+                        .map(|c| c.user_name.clone())
+                        .filter(|n| !n.is_empty())
+                        .or_else(|| ticket_payload.as_ref().map(|p| p.name.clone()))
+                        .unwrap_or_default();
+                    message.message = format!("connected:{remote_ip}|{display_name}");
+                    let captured = session.captured_cookies.read().await.clone();
+                    if !captured.trim().is_empty() && captured.trim().starts_with('{') {
+                        message.cookies = captured;
+                    } else if self.state.authorization_enabled && !message.cookies.is_empty() {
+                        let filtered = filter_cookies_for_client(&message.cookies);
+                        message.cookies = if filtered.starts_with('{') {
+                            filtered
+                        } else {
+                            "{}".to_owned()
+                        };
+                    } else if message.cookies.trim().is_empty() {
+                        message.cookies = "{}".to_owned();
                     }
                 }
                 if session
@@ -4421,6 +4592,24 @@ fn filter_cookies_for_client(raw: &str) -> String {
     kept.join("; ")
 }
 
+fn capture_cookies_json(headers: &HeaderMap, filter_sensitive: bool) -> String {
+    let mut map = serde_json::Map::new();
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else { continue };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((name, val)) = trimmed.split_once('=') {
+                let key = name.trim();
+                if key.is_empty() || (filter_sensitive && is_sensitive_cookie(key)) {
+                    continue;
+                }
+                map.insert(key.to_owned(), serde_json::Value::String(val.trim().to_owned()));
+            }
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_owned())
+}
+
 struct FileWatcherService {
     state: AppState,
 }
@@ -4771,6 +4960,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         uninstall_state: Arc::new(Mutex::new(AgentUninstallState::default())),
         uninstall_events: tokio::sync::broadcast::channel(256).0,
         tls_enabled,
+        ping_interval: Duration::from_secs(
+            env::var("REMOTEWEBVIEW_PING_INTERVAL_SECONDS")
+                .or_else(|_| env::var("PingIntervalSeconds"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(30),
+        ),
+        session_controllers: Arc::new(Mutex::new(HashMap::new())),
+        shutdown_reasons: Arc::new(Mutex::new(HashMap::new())),
     };
     let maintenance_state = state.clone();
     tokio::spawn(async move {
@@ -5246,11 +5445,9 @@ async fn wait_for_client(
         Ok(id) => id.to_string(),
         Err(_) => return text_response(StatusCode::BAD_REQUEST, "Invalid session id"),
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let session = loop {
-        if let Some(session) = state.sessions.read().await.get(&id).cloned()
-            && session.file_tx.read().await.is_some()
-        {
+        if let Some(session) = state.sessions.read().await.get(&id).cloned() {
             break Some(session);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -5262,10 +5459,20 @@ async fn wait_for_client(
         if !remote_ticket_is_authenticated(&state, &headers) {
             return ticket_challenge(&state, &headers, &format!("/wait/{id}"));
         }
-        return text_response(
-            StatusCode::REQUEST_TIMEOUT,
-            "Timed out waiting for the app to restart.",
+        let html = format!(
+            "<div style='color:#a94442;background:#f2dede;padding:16px;border-radius:8px;text-align:center;font:large Verdana'><p>Failed to restart {}.</p><p>Timed out waiting for the app to start again.</p></div>",
+            html_escape(&id)
         );
+        return Response::builder()
+            .status(StatusCode::REQUEST_TIMEOUT)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| {
+                text_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Timed out waiting for the app to restart.",
+                )
+            });
     };
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
     let owner_token = session.owner_token.read().await.clone();
@@ -5276,7 +5483,7 @@ async fn wait_for_client(
     {
         return session_access_denied(&state, &headers, &format!("/wait/{id}"));
     }
-    text_response(StatusCode::OK, "ready")
+    text_response(StatusCode::OK, "Wait completed")
 }
 
 async fn wait_for_session(state: &AppState, id: &str, timeout: Duration) -> Option<Arc<Session>> {
@@ -5347,12 +5554,18 @@ async fn start_app(
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
     }
-    if session.in_use.load(std::sync::atomic::Ordering::Relaxed)
-        && !owner_request
-        && session.owner_key.is_empty()
-    {
-        return text_response(StatusCode::CONFLICT, "This session is already in use.");
+    if session.in_use.load(std::sync::atomic::Ordering::Relaxed) && !owner_request {
+        let html = "<!doctype html><html lang='en'><head><title>Session In Use</title><meta charset='utf-8'></head><body style='margin:24px;font-family:Segoe UI,system-ui,sans-serif;text-align:center'><h2>This session is already in use</h2><p>Another browser currently has this session open.</p></body></html>";
+        return Response::builder()
+            .status(StatusCode::CONFLICT)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| {
+                text_response(StatusCode::CONFLICT, "This session is already in use.")
+            });
     }
+    *session.captured_cookies.write().await =
+        capture_cookies_json(&headers, state.authorization_enabled);
     if !session
         .in_use
         .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -5594,6 +5807,81 @@ async fn root_page(
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
     }
+    if session
+        .refresh_armed
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        if !session
+            .restart_requested
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = session
+                .create_tx
+                .send(Ok(WebMessageResponse {
+                    response: "refreshed:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                }))
+                .await;
+            let _ = session.browser_messages.send(StringRequest {
+                id: id.clone(),
+                request: "restarting:".into(),
+            });
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut client_shutdown = false;
+        loop {
+            let current = state.sessions.read().await.get(&id).cloned();
+            if current
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &session))
+            {
+                client_shutdown = true;
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if client_shutdown {
+            let process_name = html_escape(&session.process_name);
+            let host_name = html_escape(&session.host_name);
+            let title = if session.process_name.trim().is_empty()
+                || session.host_name.trim().is_empty()
+            {
+                "Restarting".to_string()
+            } else {
+                format!("Restarting <b>{process_name}</b> on host <b>{host_name}</b>")
+            };
+            let html = format!(
+                "<!doctype html><html lang='en'><head><title>Restarting...</title><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><script>var x=new XMLHttpRequest();x.onreadystatechange=function(){{if(x.readyState===4&&x.status===200)location.assign('/app/{id}');else if(x.readyState===4&&(x.status===408||x.status===400))document.getElementById('restarting').innerHTML=x.responseText;}};x.open('GET','/wait/{id}',true);x.send();</script></head><body style='margin:0;height:100%;background:#f1f2f3'><div id='restarting' style='margin:20px;text-align:center'><h1>{title}</h1><p>Waiting for the app to start again...</p></div></body></html>"
+            );
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Body::from(html))
+                .unwrap_or_else(|_| {
+                    text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Unable to create restart page",
+                    )
+                });
+        }
+        shutdown_session_if_current(&state, &id, &session, "restart-timeout").await;
+        let html = format!(
+            "<!doctype html><html><head><title>Restart Failed</title></head><body><div style='color:#a94442;background:#f2dede;text-align:center;font:large Verdana'><p>Failed to restart {}.</p><p>Running with Pid {} on system {}.</p></div></body></html>",
+            html_escape(&session.process_name),
+            session.pid,
+            html_escape(&session.host_name)
+        );
+        return Response::builder()
+            .status(StatusCode::REQUEST_TIMEOUT)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(html))
+            .unwrap_or_else(|_| text_response(StatusCode::REQUEST_TIMEOUT, "Restart failed."));
+    }
+    *session.captured_cookies.write().await =
+        capture_cookies_json(&headers, state.authorization_enabled);
     let voice_cookie_name = format!("rwv-voice-{id}");
     let voice_cookie = cookie_value(&headers, &voice_cookie_name);
     let controller_key = session
