@@ -395,6 +395,7 @@ struct AgentAdminService {
 struct AgentAdminAccess {
     admin_key_valid: bool,
     group_scope: Option<String>,
+    user_name: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -735,17 +736,18 @@ async fn authorize_agent_admin(
         let privileged_role = result.role.as_deref().is_some_and(|role| {
             role.eq_ignore_ascii_case("service") || role.eq_ignore_ascii_case("admin")
         });
-        if mutation
-            && result.group.is_empty()
-            && !unattended
-            && !privileged_role
-            && state.admin_key.is_some()
-        {
-            return Err(Status::permission_denied("Admin key required"));
+        if mutation && !unattended && !privileged_role {
+            if !result.group.is_empty() || state.admin_key.is_some() {
+                return Err(Status::permission_denied("Admin key required"));
+            }
         }
+        let user_name = read_remote_ticket(&ticket, secret)
+            .map(|payload| payload.name.trim().to_owned())
+            .filter(|name| !name.is_empty());
         return Ok(AgentAdminAccess {
             admin_key_valid: unattended,
             group_scope: (!result.group.is_empty()).then_some(result.group),
+            user_name,
         });
     }
     let supplied = metadata
@@ -864,7 +866,8 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         &self,
         request: Request<()>,
     ) -> Result<GrpcResponse<Self::WatchAgentsStream>, Status> {
-        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let metadata = request.metadata().clone();
+        let access = authorize_agent_admin(&self.state, &metadata, false).await?;
         let mut events = self.state.agent_events.subscribe();
         let state = self.state.clone();
         let group_scope = access.group_scope;
@@ -882,7 +885,14 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             loop {
                 tokio::select! {
                     _ = tx.closed() => break,
-                    _ = interval.tick() => {},
+                    _ = interval.tick() => {
+                        if state.authorization_enabled
+                            && authorize_agent_admin(&state, &metadata, false).await.is_err()
+                        {
+                            let _ = tx.send(Err(Status::unauthenticated("Sign in to continue."))).await;
+                            break;
+                        }
+                    },
                     event = events.recv() => match event {
                         Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -979,15 +989,31 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             }
         }
         let hidden = request.hidden && !require_consent;
+        let requester = if let Some(verified_name) = access.user_name.as_deref() {
+            let trimmed = request.requester.trim();
+            if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')'))
+                && close > open + 1
+                && close == trimmed.len() - 1
+            {
+                let label = trimmed[open + 1..close].trim();
+                if !label.is_empty() && label.len() <= 32 && !label.chars().any(char::is_control) {
+                    format!("{verified_name} ({label})")
+                } else {
+                    verified_name.to_owned()
+                }
+            } else {
+                verified_name.to_owned()
+            }
+        } else if request.requester.trim().is_empty() {
+            "Someone".into()
+        } else {
+            request.requester.trim().into()
+        };
         let launch = agent::LaunchCommand {
             request_id: request_id.clone(),
             session_id: session_id.clone(),
             server_url: base_url.clone(),
-            requester: if request.requester.trim().is_empty() {
-                "Someone".into()
-            } else {
-                request.requester.trim().into()
-            },
+            requester,
             require_consent,
             group: info.group.clone(),
             hidden,
@@ -1168,7 +1194,11 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             }));
         }
         let request_id = launch.request_id.clone();
+        let session_id = launch.session_id.clone();
         drop(launches);
+        if !session_id.is_empty() {
+            shutdown_session(&self.state, &session_id).await;
+        }
         command_tx
             .send(agent::HubCommand {
                 body: Some(agent::hub_command::Body::Cancel(agent::CancelCommand {
@@ -1350,7 +1380,17 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         &self,
         request: Request<agent::UpdateRpcdWatchRequest>,
     ) -> Result<GrpcResponse<Self::WatchUpdateRpcdStream>, Status> {
-        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        if self.state.admin_key.is_none()
+            && !(self.state.authorization_enabled && access.admin_key_valid)
+        {
+            return Err(Status::permission_denied(
+                "RPCD updates need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
+            ));
+        }
+        if !access.admin_key_valid {
+            return Err(Status::permission_denied("Admin key required"));
+        }
         let request = request.into_inner();
         let requested_id = request.request_id.trim().to_owned();
         ensure_agent_scope(
@@ -1635,7 +1675,17 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         &self,
         request: Request<agent::UninstallRpcdWatchRequest>,
     ) -> Result<GrpcResponse<Self::WatchUninstallRpcdStream>, Status> {
-        let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        if self.state.admin_key.is_none()
+            && !(self.state.authorization_enabled && access.admin_key_valid)
+        {
+            return Err(Status::permission_denied(
+                "RPCD uninstalls need an admin key. Set AGENT_ADMIN_KEY on the relay, or sign in through a shop.",
+            ));
+        }
+        if !access.admin_key_valid {
+            return Err(Status::permission_denied("Admin key required"));
+        }
         let request = request.into_inner();
         let requested_id = request.request_id.trim().to_owned();
         ensure_agent_scope(
@@ -2145,6 +2195,7 @@ async fn sweep_agent_state(state: AppState) {
     }
     for machine_id in timed_out_machines {
         complete_uninstall_on_disconnect(&state, &machine_id).await;
+        fail_launches_on_disconnect(&state, &machine_id).await;
     }
     if agents_changed {
         let _ = state.agent_events.send(());
@@ -2418,19 +2469,20 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty());
         let original_agent_token = hello.agent_token.trim().to_owned();
-        let mut agent_token = issued_agent_token
+        let agent_token = issued_agent_token
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| original_agent_token.clone());
-        if agent_token.is_empty() {
-            agent_token = Uuid::new_v4().simple().to_string();
-        }
-        let token_hash: [u8; 32] = sha2::Sha256::digest(agent_token.as_bytes()).into();
+        let token_hash: Option<[u8; 32]> = if agent_token.is_empty() {
+            None
+        } else {
+            Some(sha2::Sha256::digest(agent_token.as_bytes()).into())
+        };
         let now = SystemTime::now();
         let now_timestamp = timestamp_from_system_time(now);
         let info = agent::AgentInfo {
             machine_id: hello.machine_id.clone(),
-            group: enrollment_group,
+            group: enrollment_group.clone(),
             machine_name: hello.machine_name,
             os_version: hello.os_version,
             signed_in_user: hello.signed_in_user,
@@ -2452,17 +2504,28 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
         {
             let mut agents = self.state.agents.write().await;
             if let Some(existing) = agents.get(&hello.machine_id) {
+                if !existing.info.group.is_empty()
+                    && !existing.info.group.eq_ignore_ascii_case(&enrollment_group)
+                    && (existing.info.online || !authority_issued_token)
+                {
+                    return Err(Status::permission_denied(
+                        "That computer is already registered to another shop.",
+                    ));
+                }
                 // A newly issued token means the authority has already decided this connect
                 // (first enrollment, a replacement token, or a reset), so the token remembered
                 // here is out of date and must not refuse it.
-                if !authority_issued_token
-                    && existing
-                        .token_hash
-                        .is_some_and(|saved| !constant_time_eq(&saved, &token_hash))
-                {
-                    return Err(Status::permission_denied(
-                        "The agent token for this computer is invalid",
-                    ));
+                if !authority_issued_token {
+                    if let Some(saved) = existing.token_hash {
+                        let matches = token_hash
+                            .as_ref()
+                            .is_some_and(|presented| constant_time_eq(&saved, presented));
+                        if !matches {
+                            return Err(Status::permission_denied(
+                                "The agent token for this computer is invalid",
+                            ));
+                        }
+                    }
                 }
                 let _ = existing.disconnect.send(true);
             }
@@ -2471,17 +2534,36 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                 AgentRecord {
                     info,
                     commands: command_tx.clone(),
-                    token_hash: Some(token_hash),
+                    token_hash,
                     connection_id: id,
                     disconnect: disconnect_tx,
                 },
             );
         }
-        if original_agent_token != agent_token {
+        if authority_issued_token && original_agent_token != agent_token {
             let _ = command_tx
                 .send(agent::HubCommand {
                     body: Some(agent::hub_command::Body::AssignAgentToken(
                         agent::AssignAgentTokenCommand { agent_token },
+                    )),
+                })
+                .await;
+        }
+        // If an RPCD update was in progress when the agent restarted, poll its final status immediately.
+        let open_update_id = {
+            let updates = self.state.update_state.lock().await;
+            updates
+                .latest_by_machine
+                .get(&hello.machine_id)
+                .and_then(|req_id| updates.updates.get(req_id))
+                .filter(|entry| !update_is_terminal(&entry.progress))
+                .map(|entry| entry.progress.request_id.clone())
+        };
+        if let Some(request_id) = open_update_id {
+            let _ = command_tx
+                .send(agent::HubCommand {
+                    body: Some(agent::hub_command::Body::UpdateRpcdStatus(
+                        agent::UpdateRpcdStatusCommand { request_id },
                     )),
                 })
                 .await;
@@ -2609,9 +2691,47 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
             }
             if disconnected {
                 complete_uninstall_on_disconnect(&state, &machine_id).await;
+                fail_launches_on_disconnect(&state, &machine_id).await;
             }
         });
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+async fn shutdown_session(state: &AppState, id: &str) {
+    let removed = state.sessions.write().await.remove(id);
+    if let Some(session) = removed {
+        let _ = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: "shutdown:".into(),
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
+        let _ = session.closed_tx.send(true);
+        let _ = state.client_events.send(());
+    }
+}
+
+async fn fail_launches_on_disconnect(state: &AppState, machine_id: &str) {
+    let mut changed = false;
+    {
+        let mut launches = state.launches.lock().await;
+        for launch in launches.values_mut() {
+            if launch.machine_id.eq_ignore_ascii_case(machine_id)
+                && !launch_is_final(launch.progress.stage)
+                && launch.progress.stage != agent::LaunchStage::StageReady as i32
+            {
+                launch.progress.stage = agent::LaunchStage::StageFailed as i32;
+                launch.progress.detail = "The computer disconnected".into();
+                launch.updated = SystemTime::now();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = state.launch_events.send(());
     }
 }
 
@@ -3172,6 +3292,11 @@ impl WebViewIpc for WebViewService {
         &self,
         _request: Request<()>,
     ) -> Result<GrpcResponse<IdArrayResponse>, Status> {
+        if self.state.authorization_enabled {
+            return Err(Status::permission_denied(
+                "Session listing is disabled when authorization is enabled.",
+            ));
+        }
         let mut ids = IdArrayResponse::default();
         ids.responses
             .extend(self.state.sessions.read().await.keys().cloned());
@@ -3182,19 +3307,62 @@ impl WebViewIpc for WebViewService {
         &self,
         request: Request<Streaming<PingMessageRequest>>,
     ) -> Result<GrpcResponse<Self::PingStream>, Status> {
+        let app_key = request
+            .metadata()
+            .get("x-app-key")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(8);
-        let sessions = self.state.sessions.clone();
+        let state = self.state.clone();
         tokio::spawn(async move {
-            let mut active_sessions = std::collections::HashSet::new();
-            while let Ok(Some(message)) = inbound.message().await {
-                if message.initialize {
-                    if let Some(session) = sessions.read().await.get(&message.id) {
+            let mut bound_id: Option<String> = None;
+            let ping_timeout = Duration::from_secs(60);
+            loop {
+                let next_msg = tokio::time::timeout(ping_timeout, inbound.message()).await;
+                let Ok(Ok(Some(message))) = next_msg else {
+                    if let Some(ref id) = bound_id {
+                        let _ = tx
+                            .send(Ok(PingMessageResponse {
+                                id: id.clone(),
+                                cancelled: true,
+                            }))
+                            .await;
+                    }
+                    break;
+                };
+                if let Some(ref existing) = bound_id {
+                    if existing != &message.id {
+                        let _ = tx
+                            .send(Err(Status::permission_denied(
+                                "Ping stream is bound to a different session.",
+                            )))
+                            .await;
+                        break;
+                    }
+                } else {
+                    let Some(session) = state.sessions.read().await.get(&message.id).cloned() else {
+                        let _ = tx
+                            .send(Err(Status::not_found("Session not found.")))
+                            .await;
+                        break;
+                    };
+                    if !session.app_key.is_empty()
+                        && !app_key.as_deref().is_some_and(|supplied| {
+                            constant_time_eq(supplied.as_bytes(), session.app_key.as_bytes())
+                        })
+                    {
+                        let _ = tx
+                            .send(Err(Status::permission_denied("Invalid app key.")))
+                            .await;
+                        break;
+                    }
+                    if message.initialize {
                         session
                             .ping_active
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        active_sessions.insert(message.id.clone());
                     }
+                    bound_id = Some(message.id.clone());
                 }
                 let response = PingMessageResponse {
                     id: message.id,
@@ -3204,12 +3372,13 @@ impl WebViewIpc for WebViewService {
                     break;
                 }
             }
-            for id in active_sessions {
-                if let Some(session) = sessions.read().await.get(&id) {
+            if let Some(id) = bound_id {
+                if let Some(session) = state.sessions.read().await.get(&id).cloned() {
                     session
                         .ping_active
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
+                shutdown_session(&state, &id).await;
             }
         });
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
@@ -3507,6 +3676,9 @@ impl BrowserIpc for BrowserService {
             } else {
                 if message.message == "connected:" {
                     message.message = format!("connected:{remote_ip}|");
+                    if self.state.authorization_enabled && !message.cookies.is_empty() {
+                        message.cookies = filter_cookies_for_client(&message.cookies);
+                    }
                 }
                 if session
                     .create_tx
@@ -4126,7 +4298,54 @@ impl ClientIpc for ClientService {
     }
 }
 
-struct FileWatcherService;
+fn is_sensitive_cookie(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "rwv-relay-ticket"
+        || lower == "rbwv-test-user"
+        || lower.starts_with("rbwv-owner-")
+        || lower.starts_with("rbwv-voice-")
+        || lower.starts_with("rwv-voice-")
+        || lower.starts_with(".aspnetcore.")
+        || lower.starts_with("__host-")
+        || lower.starts_with("__secure-")
+}
+
+fn filter_cookies_for_client(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
+        {
+            let filtered: serde_json::Map<String, serde_json::Value> = map
+                .into_iter()
+                .filter(|(k, _)| !is_sensitive_cookie(k))
+                .collect();
+            return if filtered.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&filtered).unwrap_or_default()
+            };
+        }
+    }
+    let kept: Vec<&str> = trimmed
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| {
+            !pair.is_empty()
+                && pair
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !is_sensitive_cookie(name))
+        })
+        .collect();
+    kept.join("; ")
+}
+
+struct FileWatcherService {
+    state: AppState,
+}
 
 #[tonic::async_trait]
 impl FileWatcherIpc for FileWatcherService {
@@ -4136,6 +4355,33 @@ impl FileWatcherIpc for FileWatcherService {
         &self,
         request: Request<WatchFileRequest>,
     ) -> Result<GrpcResponse<Self::WatchFileStream>, Status> {
+        let is_dev = env::var("ASPNETCORE_ENVIRONMENT")
+            .or_else(|_| env::var("DOTNET_ENVIRONMENT"))
+            .is_ok_and(|v| v.eq_ignore_ascii_case("Development"));
+        let enabled = env::var("FileWatcher__Enabled")
+            .or_else(|_| env::var("REMOTEWEBVIEW_FILEWATCHER_ENABLED"))
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(is_dev);
+        if !enabled {
+            return Err(Status::permission_denied("FileWatcher is disabled."));
+        }
+        if self.state.authorization_enabled {
+            let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+            if access.group_scope.is_some() || !access.admin_key_valid {
+                return Err(Status::permission_denied(
+                    "Operator access is required to watch files.",
+                ));
+            }
+        }
+        let allowed_root = env::var_os("FileWatcher__AllowedRoot")
+            .or_else(|| env::var_os("REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT"))
+            .filter(|v| !v.is_empty());
+        if self.state.authorization_enabled && allowed_root.is_none() {
+            return Err(Status::permission_denied(
+                "FileWatcher:AllowedRoot must be configured when authorization is enabled.",
+            ));
+        }
+
         let requested = request.into_inner().file_path;
         if requested.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -4154,7 +4400,7 @@ impl FileWatcherIpc for FileWatcherService {
                 "File {requested} does not exist."
             )));
         }
-        if let Some(root) = env::var_os("REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT") {
+        if let Some(root) = allowed_root {
             let root = std::fs::canonicalize(root).map_err(|e| {
                 Status::failed_precondition(format!("Invalid file watcher root: {e}"))
             })?;
@@ -4479,7 +4725,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(ClientIpcServer::new(ClientService {
             state: state.clone(),
         }))
-        .add_service(FileWatcherIpcServer::new(FileWatcherService))
+        .add_service(FileWatcherIpcServer::new(FileWatcherService {
+            state: state.clone(),
+        }))
         .add_service(agent::agent_hub_server::AgentHubServer::new(
             AgentHubService {
                 state: state.clone(),
@@ -4895,23 +5143,7 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response<
 async fn status(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Response<Body> {
-    if state.authorization_enabled {
-        let parsed = Uuid::parse_str(&id).ok().map(|parsed| parsed.to_string());
-        let session = if let Some(id) = parsed.as_ref() {
-            state.sessions.read().await.get(id).cloned()
-        } else {
-            None
-        };
-        if session
-            .as_ref()
-            .is_some_and(|session| !remote_ticket_allows_session(&state, &headers, &session.group))
-            || (session.is_none() && !remote_ticket_is_authenticated(&state, &headers))
-        {
-            return ticket_challenge(&state, &headers, &format!("/status/{id}"));
-        }
-    }
     let connected = match Uuid::parse_str(&id) {
         Ok(id) => state.sessions.read().await.contains_key(&id.to_string()),
         Err(_) => false,
@@ -5016,7 +5248,7 @@ async fn start_app(
         return session_access_denied(&state, &headers, &format!("/app/{id}"));
     }
     let mut page_cookie = None;
-    if owner_request {
+    if !owner_request {
         if let Some(voice) = &session.voice {
             let name = format!("rwv-voice-{id}");
             if let Some(page_key) = voice.take_page_key(None) {
@@ -5424,7 +5656,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn root_redirect(id: &str, query: &HashMap<String, String>) -> String {
-    let keep = ["role", "control", "key"]
+    let keep = ["role", "control"]
         .into_iter()
         .filter_map(|key| query.get(key).map(|value| format!("{key}={value}")))
         .collect::<Vec<_>>();
@@ -5838,3 +6070,43 @@ fn text_response(status: StatusCode, text: &str) -> Response<Body> {
         .body(Body::from(text.to_owned()))
         .unwrap()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_cookies_strips_sensitive_entries_from_json_and_header() {
+        let json = r#"{"rwv-relay-ticket":"secret","rbwv-owner-123":"tok","rwv-voice-123":"v","theme":"dark"}"#;
+        let filtered_json = filter_cookies_for_client(json);
+        assert_eq!(filtered_json, r#"{"theme":"dark"}"#);
+
+        let only_sensitive = r#"{"rwv-relay-ticket":"secret",".AspNetCore.Cookies":"x"}"#;
+        assert_eq!(filter_cookies_for_client(only_sensitive), "");
+
+        let header = "rwv-relay-ticket=abc; theme=light; __Host-session=xyz; lang=en";
+        assert_eq!(filter_cookies_for_client(header), "theme=light; lang=en");
+    }
+
+    #[test]
+    fn root_redirect_strips_owner_key() {
+        let mut q = HashMap::new();
+        q.insert("role".into(), "owner".into());
+        q.insert("key".into(), "super-secret".into());
+        q.insert("control".into(), "1".into());
+        let target = root_redirect("abc", &q);
+        assert!(target.starts_with("/abc?"));
+        assert!(!target.contains("super-secret"));
+        assert!(!target.contains("key="));
+        assert!(target.contains("role=owner"));
+        assert!(target.contains("control=1"));
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_bytes() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"Secret"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+    }
+}
+
