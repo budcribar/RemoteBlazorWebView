@@ -157,12 +157,12 @@ impl VoiceRoom {
     }
     fn join(&self, key: &str, tx: mpsc::Sender<String>) -> Option<bool> {
         let mut s = self.state.lock().ok()?;
-        let host = s.host.is_none() && key == self.host_key;
+        let host = s.host.is_none() && constant_time_eq(key.as_bytes(), self.host_key.as_bytes());
         if host {
             s.host = Some(VoicePeer { tx });
             return Some(true);
         }
-        if key == self.controller_key
+        if constant_time_eq(key.as_bytes(), self.controller_key.as_bytes())
             && (if s.mirror_granted {
                 s.controller.is_none()
             } else {
@@ -178,7 +178,7 @@ impl VoiceRoom {
     fn take_page_key(&self, cookie: Option<&str>) -> Option<String> {
         let mut s = self.state.lock().ok()?;
         if let Some(key) = cookie {
-            if key == self.page_key && !s.page_claimed {
+            if constant_time_eq(key.as_bytes(), self.page_key.as_bytes()) && !s.page_claimed {
                 s.page_claimed = true;
                 return Some(self.controller_key.clone());
             }
@@ -2591,38 +2591,102 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                             let body = message.body;
                             match body {
                                 Some(agent::agent_message::Body::Heartbeat(heartbeat)) => {
-                                    let mut agents = state.agents.write().await;
-                                    if let Some(record) = agents.get_mut(&machine_id).filter(|record| record.connection_id == id) {
-                                        record.info.signed_in_user = heartbeat.signed_in_user;
-                                        record.info.session_running = heartbeat.session_running;
-                                        record.info.session_id = heartbeat.session_id;
-                                        record.info.cached_app_version = heartbeat.cached_app_version;
-                                        record.info.metrics_schedule_revision = heartbeat.metrics_schedule_revision;
-                                        record.info.alert_settings_revision = heartbeat.alert_settings_revision;
-                                        record.info.utc_offset_minutes = heartbeat.utc_offset_minutes;
-                                        record.info.power_source = heartbeat.power_source;
-                                        record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                    let mut changed = false;
+                                    {
+                                        let mut agents = state.agents.write().await;
+                                        if let Some(record) = agents.get_mut(&machine_id).filter(|record| record.connection_id == id) {
+                                            changed = record.info.signed_in_user != heartbeat.signed_in_user
+                                                || record.info.session_running != heartbeat.session_running
+                                                || record.info.session_id != heartbeat.session_id
+                                                || record.info.cached_app_version != heartbeat.cached_app_version
+                                                || record.info.metrics_schedule_revision != heartbeat.metrics_schedule_revision
+                                                || record.info.alert_settings_revision != heartbeat.alert_settings_revision
+                                                || record.info.utc_offset_minutes != heartbeat.utc_offset_minutes
+                                                || record.info.power_source != heartbeat.power_source;
+                                            record.info.signed_in_user = heartbeat.signed_in_user;
+                                            record.info.session_running = heartbeat.session_running;
+                                            record.info.session_id = heartbeat.session_id;
+                                            record.info.cached_app_version = heartbeat.cached_app_version;
+                                            record.info.metrics_schedule_revision = heartbeat.metrics_schedule_revision;
+                                            record.info.alert_settings_revision = heartbeat.alert_settings_revision;
+                                            record.info.utc_offset_minutes = heartbeat.utc_offset_minutes;
+                                            record.info.power_source = heartbeat.power_source;
+                                            record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                        }
                                     }
-                                    drop(agents);
-                                    let _ = state.agent_events.send(());
+                                    if changed {
+                                        let _ = state.agent_events.send(());
+                                    }
                                 }
                                 Some(agent::agent_message::Body::Hello(_)) => {
                                     warn!(machine_id = %machine_id, "agent sent a second AgentHello; ignored");
                                 }
-                                Some(agent::agent_message::Body::Progress(progress)) => {
-                                    let mut launches = state.launches.lock().await;
-                                    if let Some(launch) = launches.get_mut(&progress.request_id) {
-                                        if launch.machine_id.eq_ignore_ascii_case(&machine_id) {
-                                            launch.progress = progress;
-                                            launch.updated = SystemTime::now();
-                                            let _ = state.launch_events.send(());
+                                Some(agent::agent_message::Body::Progress(mut progress)) => {
+                                    let mut launch_updated = false;
+                                    {
+                                        let mut launches = state.launches.lock().await;
+                                        if let Some(launch) = launches.get_mut(&progress.request_id) {
+                                            if launch.machine_id.eq_ignore_ascii_case(&machine_id)
+                                                && !launch_is_final(launch.progress.stage)
+                                            {
+                                                if progress.session_id.is_empty() {
+                                                    progress.session_id = launch.progress.session_id.clone();
+                                                }
+                                                launch.progress = progress.clone();
+                                                launch.updated = SystemTime::now();
+                                                launch_updated = true;
+                                            }
+                                        } else if !progress.request_id.trim().is_empty() {
+                                            launches.insert(
+                                                progress.request_id.clone(),
+                                                AgentLaunch {
+                                                    machine_id: machine_id.clone(),
+                                                    progress: progress.clone(),
+                                                    updated: SystemTime::now(),
+                                                },
+                                            );
+                                            launch_updated = true;
+                                        }
+                                    }
+                                    if launch_updated {
+                                        let _ = state.launch_events.send(());
+                                        let mut agent_changed = false;
+                                        {
+                                            let mut agents = state.agents.write().await;
+                                            if let Some(record) = agents.get_mut(&machine_id).filter(|r| r.connection_id == id) {
+                                                record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                                                if progress.stage == agent::LaunchStage::StageReady as i32 {
+                                                    record.info.session_running = true;
+                                                    if !progress.session_id.is_empty() {
+                                                        record.info.session_id = progress.session_id.clone();
+                                                    }
+                                                    agent_changed = true;
+                                                } else if progress.stage == agent::LaunchStage::StageEnded as i32 {
+                                                    record.info.session_running = false;
+                                                    record.info.session_id.clear();
+                                                    agent_changed = true;
+                                                }
+                                            }
+                                        }
+                                        if agent_changed {
+                                            let _ = state.agent_events.send(());
                                         }
                                     }
                                 }
                                 Some(agent::agent_message::Body::Metrics(batch)) => {
-                                    let info = state.agents.read().await.get(&machine_id).map(|record| record.info.clone());
+                                    let info = state.agents.read().await.get(&machine_id).filter(|r| r.connection_id == id).map(|record| record.info.clone());
                                     if let Some(info) = info {
-                                        let runs = batch.runs.into_iter().filter(|run| !run.run_id.trim().is_empty() && run.seq > 0).take(50).collect::<Vec<_>>();
+                                        let runs = batch
+                                            .runs
+                                            .into_iter()
+                                            .filter(|run| !run.run_id.trim().is_empty() && run.seq > 0)
+                                            .take(50)
+                                            .map(|mut run| {
+                                                run.metrics.retain(|m| m.value.is_finite());
+                                                run.metrics.truncate(16);
+                                                run
+                                            })
+                                            .collect::<Vec<_>>();
                                         if !runs.is_empty() {
                                             let _ = state.metrics_events.send(agent::MetricsUpload {
                                                 machine_id: info.machine_id,
@@ -2634,9 +2698,22 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                     }
                                 }
                                 Some(agent::agent_message::Body::Alerts(batch)) => {
-                                    let info = state.agents.read().await.get(&machine_id).map(|record| record.info.clone());
+                                    let info = state.agents.read().await.get(&machine_id).filter(|r| r.connection_id == id).map(|record| record.info.clone());
                                     if let Some(info) = info {
-                                        let alerts = batch.alerts.into_iter().filter(|alert| !alert.alert_id.trim().is_empty() && alert.seq > 0).take(50).collect::<Vec<_>>();
+                                        let alerts = batch
+                                            .alerts
+                                            .into_iter()
+                                            .filter(|alert| !alert.alert_id.trim().is_empty() && alert.seq > 0 && !alert.kind.trim().is_empty())
+                                            .take(50)
+                                            .map(|mut alert| {
+                                                if alert.count < 1 {
+                                                    alert.count = 1;
+                                                }
+                                                alert.source_events.truncate(4);
+                                                alert.related_checks.truncate(4);
+                                                alert
+                                            })
+                                            .collect::<Vec<_>>();
                                         if !alerts.is_empty() {
                                             let _ = state.alert_events.send(agent::AlertUpload {
                                                 machine_id: info.machine_id,
@@ -3185,15 +3262,14 @@ impl WebViewIpc for WebViewService {
         let id = Uuid::parse_str(&init_message.client_id)
             .map_err(|_| Status::invalid_argument("ClientId must be a GUID"))?
             .to_string();
-        let session = self
-            .state
-            .sessions
-            .read()
+        let session = wait_for_session(&self.state, &id, Duration::from_secs(60))
             .await
-            .get(&id)
-            .cloned()
             .ok_or_else(|| Status::not_found("Session not found"))?;
-        if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
+        if !session.app_key.is_empty()
+            && !app_key.as_deref().is_some_and(|supplied| {
+                constant_time_eq(supplied.as_bytes(), session.app_key.as_bytes())
+            })
+        {
             return Err(Status::permission_denied("Not this session's app"));
         }
         *session.html_host_path.write().await = init.html_host_path;
@@ -3204,6 +3280,7 @@ impl WebViewIpc for WebViewService {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let session_reader = session.clone();
+        let state_close = self.state.clone();
         tokio::spawn(async move {
             loop {
                 match inbound.message().await {
@@ -3215,6 +3292,7 @@ impl WebViewIpc for WebViewService {
                     }
                 }
             }
+            shutdown_session(&state_close, &session_reader.id).await;
             *session_reader.file_tx.write().await = None;
             session_reader.pending.lock().await.clear();
             info!(session_id = %session_reader.id, "file stream disconnected");
@@ -5080,8 +5158,16 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
         room.leave(is_host);
         return;
     }
+    let mut closed_rx = session.closed_tx.subscribe();
+    if *closed_rx.borrow() {
+        room.leave(is_host);
+        return;
+    }
     loop {
         tokio::select! {
+            changed = closed_rx.changed() => {
+                if changed.is_err() || *closed_rx.borrow() { break; }
+            }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) if text.len() <= 16*1024 => if !room.forward(is_host, &text, &tx) { break; },
                 _ => break,
@@ -5494,12 +5580,14 @@ async fn root_page(
     let owner_key_matches = owner_role
         && query
             .get("key")
-            .is_some_and(|key| key == &session.owner_key);
+            .is_some_and(|key| constant_time_eq(key.as_bytes(), session.owner_key.as_bytes()));
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
     let token = session.owner_token.read().await.clone();
     let owner_request = (session.owner_key.is_empty() && owner_role)
         || owner_key_matches
-        || owner_cookie.as_deref().is_some_and(|value| value == token);
+        || owner_cookie
+            .as_deref()
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), token.as_bytes()));
     if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
         return session_access_denied(&state, &headers, &format!("/{id}"));
     }
@@ -5512,6 +5600,7 @@ async fn root_page(
         .voice
         .as_ref()
         .and_then(|voice| voice.take_page_key(voice_cookie.as_deref()));
+    let had_voice_key = controller_key.is_some();
     if !session
         .in_use
         .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -5527,17 +5616,29 @@ async fn root_page(
             .await;
     }
     let host_path = session.html_host_path.read().await.clone();
-    let has_owner_cookie =
-        cookie_value(&headers, &format!("rbwv-owner-{id}")).is_some_and(|value| value == token);
-    let response = serve_file_path(
+    let has_owner_cookie = owner_cookie
+        .as_deref()
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), token.as_bytes()));
+    let mut response = serve_file_path(
         state,
-        id,
+        id.clone(),
         host_path,
         raw_query.unwrap_or_default(),
         headers,
         controller_key,
     )
     .await;
+    if had_voice_key {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        if let Ok(clear) = HeaderValue::from_str(&format!(
+            "{voice_cookie_name}=; Path=/{id}; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
+        )) {
+            response.headers_mut().append(header::SET_COOKIE, clear);
+        }
+    }
     if response.status().is_success() {
         session
             .page_served
@@ -5572,13 +5673,22 @@ async fn mirror_page(
     let owner_token = session.owner_token.read().await.clone();
     if !owner_cookie
         .as_deref()
-        .is_some_and(|value| value == owner_token)
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), owner_token.as_bytes()))
         && !remote_ticket_allows_session(&state, &headers, &session.group)
     {
         return session_access_denied(&state, &headers, &format!("/mirror/{id}"));
     }
     if !session.enable_mirrors {
         return text_response(StatusCode::BAD_REQUEST, "Mirroring is not enabled");
+    }
+    let primary_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !session.in_use.load(std::sync::atomic::Ordering::Acquire)
+        || session.file_tx.read().await.is_none()
+    {
+        if tokio::time::Instant::now() >= primary_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if !session.in_use.load(std::sync::atomic::Ordering::Acquire)
         || session.file_tx.read().await.is_none()
@@ -5630,7 +5740,8 @@ async fn mirror_page(
     } else {
         None
     };
-    let response = serve_file_path(
+    let has_voice_key = voice_key.is_some();
+    let mut response = serve_file_path(
         state,
         id,
         host_path,
@@ -5639,10 +5750,11 @@ async fn mirror_page(
         voice_key,
     )
     .await;
-    if response.status().is_success() {
-        session
-            .page_served
-            .store(true, std::sync::atomic::Ordering::Release);
+    if has_voice_key {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
     }
     response
 }
