@@ -2409,8 +2409,14 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
             + 1;
         let (command_tx, mut command_rx) = mpsc::channel(64);
         let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(false);
+        let authority_issued_token = issued_agent_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
         let original_agent_token = hello.agent_token.trim().to_owned();
-        let mut agent_token = issued_agent_token.unwrap_or_else(|| original_agent_token.clone());
+        let mut agent_token = issued_agent_token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| original_agent_token.clone());
         if agent_token.is_empty() {
             agent_token = Uuid::new_v4().simple().to_string();
         }
@@ -2441,9 +2447,13 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
         {
             let mut agents = self.state.agents.write().await;
             if let Some(existing) = agents.get(&hello.machine_id) {
-                if existing
-                    .token_hash
-                    .is_some_and(|saved| !constant_time_eq(&saved, &token_hash))
+                // A newly issued token means the authority has already decided this connect
+                // (first enrollment, a replacement token, or a reset), so the token remembered
+                // here is out of date and must not refuse it.
+                if !authority_issued_token
+                    && existing
+                        .token_hash
+                        .is_some_and(|saved| !constant_time_eq(&saved, &token_hash))
                 {
                     return Err(Status::permission_denied(
                         "The agent token for this computer is invalid",
