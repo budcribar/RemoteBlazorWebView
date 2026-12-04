@@ -233,10 +233,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 if (IsUninstallTerminal(uninstall.Latest))
                     return null;
 
-                bool newerThanLatest = string.IsNullOrEmpty(entry.LatestUninstallRequestId)
-                    || string.Equals(entry.LatestUninstallRequestId, stored.RequestId, StringComparison.OrdinalIgnoreCase)
-                    || !uninstalls.TryGetValue(entry.LatestUninstallRequestId, out var currentLatest)
-                    || IsUninstallTerminal(currentLatest.Latest);
+                bool newerThanLatest = NewerThanLatestUninstall(entry, stored.RequestId);
 
                 uninstall.Latest = stored;
                 uninstall.Updated = time.GetUtcNow();
@@ -283,6 +280,12 @@ namespace PeakSWC.RemoteWebView.Agents
             }
         }
 
+        private bool NewerThanLatestUninstall(AgentEntry entry, string requestId) =>
+            string.IsNullOrEmpty(entry.LatestUninstallRequestId)
+            || string.Equals(entry.LatestUninstallRequestId, requestId, StringComparison.OrdinalIgnoreCase)
+            || !uninstalls.TryGetValue(entry.LatestUninstallRequestId, out var currentLatest)
+            || IsUninstallTerminal(currentLatest.Latest);
+
         private void CompleteUninstallOnDisconnectNoLock(AgentEntry entry)
         {
             if (string.IsNullOrEmpty(entry.LatestUninstallRequestId)
@@ -304,10 +307,10 @@ namespace PeakSWC.RemoteWebView.Agents
             uninstall.Latest = completed;
             uninstall.Updated = time.GetUtcNow();
 
-            foreach (var subscriber in uninstall.Subscribers)
+            foreach (var writer in uninstall.Subscribers.Select(subscriber => subscriber.Writer))
             {
-                subscriber.Writer.TryWrite(completed);
-                subscriber.Writer.TryComplete();
+                writer.TryWrite(completed);
+                writer.TryComplete();
             }
             uninstall.Subscribers.Clear();
 
