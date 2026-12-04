@@ -5049,6 +5049,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/{id}", get(root_page))
         .route("/{id}/{*path}", get(serve_file))
         .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
+        .fallback(serve_file_referer_fallback)
         .with_state(state.clone())
         .merge(grpc_router);
 
@@ -5076,16 +5077,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("{{\"http\":\"{actual_url}\",\"grpc\":\"{actual_url}\"}}");
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
+    let mut listener_handles = Vec::new();
     for listener in listeners {
         let app = http_app.clone();
         let acceptor = tls_acceptor.clone();
-        tokio::spawn(async move {
-            serve_unified_listener(listener, app, acceptor).await;
-        });
+        let rx = shutdown_rx.clone();
+        let conns = active_conns.clone();
+        let notify = drain_notify.clone();
+        listener_handles.push(tokio::spawn(async move {
+            serve_unified_listener(listener, app, acceptor, rx, conns, notify).await;
+        }));
     }
 
     wait_for_shutdown_signal().await;
-    info!("Rust relay shutting down");
+    info!("Rust relay shutting down, draining active connections");
+    let _ = shutdown_tx.send(true);
+    {
+        let sessions = state.sessions.read().await;
+        for session in sessions.values() {
+            let _ = session.closed_tx.send(true);
+        }
+    }
+    for handle in listener_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while active_conns.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                remaining_connections = active_conns.load(std::sync::atomic::Ordering::Acquire),
+                "graceful shutdown drain timeout reached"
+            );
+            break;
+        }
+        let _ = tokio::time::timeout(remaining, drain_notify.notified()).await;
+    }
     Ok(())
 }
 
@@ -5176,13 +5206,42 @@ fn load_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std:
     Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
 }
 
+struct ActiveConnGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
 async fn serve_unified_listener(
     listener: tokio::net::TcpListener,
     app: Router,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    active_conns: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
 ) {
     loop {
-        let (stream, _peer_addr) = match listener.accept().await {
+        let accepted = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, _peer_addr) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 warn!(error = %err, "accept failed");
@@ -5192,7 +5251,14 @@ async fn serve_unified_listener(
         let _ = stream.set_nodelay(true);
         let app = app.clone();
         let acceptor = tls_acceptor.clone();
+        let mut conn_shutdown = shutdown_rx.clone();
+        active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let guard = ActiveConnGuard {
+            active: active_conns.clone(),
+            notify: drain_notify.clone(),
+        };
         tokio::spawn(async move {
+            let _guard = guard;
             let service = hyper_util::service::TowerToHyperService::new(app);
             let mut builder = hyper_util::server::conn::auto::Builder::new(
                 hyper_util::rt::TokioExecutor::new(),
@@ -5207,8 +5273,17 @@ async fn serve_unified_listener(
                 match acceptor.accept(stream).await {
                     Ok(tls_stream) => {
                         let io = hyper_util::rt::TokioIo::new(tls_stream);
-                        if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
-                            tracing::debug!(error = %err, "TLS connection closed");
+                        let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(io, service));
+                        tokio::select! {
+                            res = conn.as_mut() => {
+                                if let Err(err) = res {
+                                    tracing::debug!(error = %err, "TLS connection closed");
+                                }
+                            }
+                            _ = conn_shutdown.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
                         }
                     }
                     Err(err) => {
@@ -5217,12 +5292,57 @@ async fn serve_unified_listener(
                 }
             } else {
                 let io = hyper_util::rt::TokioIo::new(stream);
-                if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
-                    tracing::debug!(error = %err, "HTTP connection closed");
+                let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(io, service));
+                tokio::select! {
+                    res = conn.as_mut() => {
+                        if let Err(err) = res {
+                            tracing::debug!(error = %err, "HTTP connection closed");
+                        }
+                    }
+                    _ = conn_shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
                 }
             }
         });
     }
+}
+
+fn extract_session_id_from_referer(headers: &HeaderMap) -> Option<String> {
+    let referer = headers.get(header::REFERER)?.to_str().ok()?;
+    let path = if let Some((_, rest)) = referer.split_once("://") {
+        rest.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        referer.trim_start_matches('/')
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    for segment in path.split('/') {
+        if let Ok(parsed) = Uuid::parse_str(segment) {
+            return Some(parsed.to_string());
+        }
+    }
+    None
+}
+
+async fn serve_file_referer_fallback(
+    State(state): State<AppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    let Some(id) = extract_session_id_from_referer(&headers) else {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    };
+    let path = uri.path().trim_start_matches('/').to_owned();
+    if path.is_empty() {
+        return text_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    let raw_query = uri.query().unwrap_or("").to_owned();
+    serve_file_path(state, id, path, raw_query, headers, None).await
 }
 
 async fn grpc_base_uri(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
