@@ -2113,6 +2113,7 @@ fn uninstall_is_terminal(progress: &agent::UninstallRpcdProgress) -> bool {
 async fn sweep_agent_state(state: AppState) {
     let now = SystemTime::now();
     let mut agents_changed = false;
+    let mut timed_out_machines = Vec::new();
     {
         let mut agents = state.agents.write().await;
         agents.retain(|_, record| {
@@ -2131,6 +2132,7 @@ async fn sweep_agent_state(state: AppState) {
             if record.info.online && silence >= Duration::from_secs(90) {
                 record.info.online = false;
                 let _ = record.disconnect.send(true);
+                timed_out_machines.push(record.info.machine_id.clone());
                 agents_changed = true;
                 return true;
             }
@@ -2140,6 +2142,9 @@ async fn sweep_agent_state(state: AppState) {
             }
             true
         });
+    }
+    for machine_id in timed_out_machines {
+        complete_uninstall_on_disconnect(&state, &machine_id).await;
     }
     if agents_changed {
         let _ = state.agent_events.send(());
@@ -2589,18 +2594,51 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                     }
                 }
             }
-            let mut agents = state.agents.write().await;
-            if let Some(record) = agents
-                .get_mut(&machine_id)
-                .filter(|record| record.connection_id == id)
+            let mut disconnected = false;
             {
-                record.info.online = false;
-                record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
-                let _ = state.agent_events.send(());
+                let mut agents = state.agents.write().await;
+                if let Some(record) = agents
+                    .get_mut(&machine_id)
+                    .filter(|record| record.connection_id == id)
+                {
+                    record.info.online = false;
+                    record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
+                    let _ = state.agent_events.send(());
+                    disconnected = true;
+                }
+            }
+            if disconnected {
+                complete_uninstall_on_disconnect(&state, &machine_id).await;
             }
         });
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
     }
+}
+
+async fn complete_uninstall_on_disconnect(state: &AppState, machine_id: &str) {
+    let completed = {
+        let uninstalls = state.uninstall_state.lock().await;
+        let Some(request_id) = uninstalls.latest_by_machine.get(machine_id) else {
+            return;
+        };
+        let Some(entry) = uninstalls.uninstalls.get(request_id) else {
+            return;
+        };
+        let latest = &entry.progress;
+        if uninstall_is_terminal(latest)
+            || !latest.stage.eq_ignore_ascii_case("uninstalling")
+            || !latest.remove_agent
+        {
+            return;
+        }
+        let mut completed = latest.clone();
+        completed.stage = "succeeded".into();
+        completed.terminal = true;
+        completed.detail = "Uninstall completed and the agent disconnected.".into();
+        completed.error = String::new();
+        completed
+    };
+    record_uninstall_progress(state, machine_id, completed).await;
 }
 
 fn timestamp_from_system_time(time: SystemTime) -> prost_types::Timestamp {
