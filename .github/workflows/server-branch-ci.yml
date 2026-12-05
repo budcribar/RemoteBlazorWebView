@@ -19,6 +19,7 @@ on:
       - 'src/RemoteWebViewService.Lib/**'
       - 'src/RemoteWebViewService.RemoteTicket/**'
       - 'src/RemoteWebView/**'
+      - 'src/RemoteBlazorWebView/**'
       - 'src/RemoteWebView.Blazor.JS/**'
       - 'src/EditWebView/**'
       - 'src/RemoteBlazorWebView.SourceGenerators/**'
@@ -117,6 +118,7 @@ jobs:
           set -euo pipefail
           common=(-c Release -p:Platform=x64 -p:EnableWindowsTargeting=true -p:PackAsTool=false -p:GeneratePackageOnBuild=false)
           projects=(
+            src/RemoteBlazorWebView/RemoteBlazorWebView.csproj # the Photino host (Linux and macOS desktops)
             test/StaticContentCache.ServiceTests/StaticContentCache.ServiceTests.csproj
             test/StaticContentCache.Tests/StaticContentCache.Tests.csproj
             test/RemoteWebView.Lifecycle.Tests/RemoteWebView.Lifecycle.Tests.csproj

@@ -51,7 +51,7 @@ namespace PeakSWC.RemoteWebView
 
             // We assume the host page is always in the root of the content directory, because it's
             // unclear there's any other use case. We can add more options later if so.
-            string hostPage = @"wwwroot\index.html";
+            string hostPage = Path.Combine("wwwroot", "index.html");
             var contentRootDir = Path.GetDirectoryName(Path.GetFullPath(hostPage))!;
             var hostPageRelativePath = Path.GetRelativePath(contentRootDir, hostPage);
             //var fileProvider = new PhysicalFileProvider(contentRootDir);
@@ -83,7 +83,7 @@ namespace PeakSWC.RemoteWebView
                 WindowManager?.Navigate("/");
             else
             {
-                WindowManager?.Navigate(@"wwwroot\index.html");
+                WindowManager?.Navigate("wwwroot/index.html");
                 MainWindow.NavigateToString(RemoteBlazorWebViewWindow.StartPage);
             }
                
