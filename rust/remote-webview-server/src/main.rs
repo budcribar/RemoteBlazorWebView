@@ -161,17 +161,13 @@ impl VoiceRoom {
     }
     fn join(&self, key: &str, tx: mpsc::Sender<String>) -> Option<bool> {
         let mut s = self.state.lock().ok()?;
-        let host = s.host.is_none() && constant_time_eq(key.as_bytes(), self.host_key.as_bytes());
+        let host = constant_time_eq(key.as_bytes(), self.host_key.as_bytes());
         if host {
             s.host = Some(VoicePeer { tx });
             return Some(true);
         }
         if constant_time_eq(key.as_bytes(), self.controller_key.as_bytes())
-            && (if s.mirror_granted {
-                s.controller.is_none()
-            } else {
-                !s.controller_connected
-            })
+            && (s.mirror_granted || !s.controller_connected)
         {
             s.controller_connected = true;
             s.controller = Some(VoicePeer { tx });
@@ -197,9 +193,6 @@ impl VoiceRoom {
     fn take_mirror_key(&self) -> Option<String> {
         let mut s = self.state.lock().ok()?;
         if (s.page_granted || s.page_claimed) && !s.mirror_granted {
-            return None;
-        }
-        if s.controller.is_some() {
             return None;
         }
         s.page_granted = true;
@@ -261,8 +254,18 @@ impl VoiceRoom {
         }
         true
     }
-    fn leave(&self, host: bool) {
+    fn leave(&self, host: bool, sender: &mpsc::Sender<String>) {
         if let Ok(mut s) = self.state.lock() {
+            let is_current = if host {
+                s.host.as_ref().is_some_and(|p| p.tx.same_channel(sender))
+            } else {
+                s.controller
+                    .as_ref()
+                    .is_some_and(|p| p.tx.same_channel(sender))
+            };
+            if !is_current {
+                return;
+            }
             let other = if host {
                 s.controller.as_ref()
             } else {
@@ -5467,12 +5470,12 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
     }
     let ready = serde_json::json!({"type":"ready","iceServers":servers}).to_string();
     if socket.send(Message::Text(ready.into())).await.is_err() {
-        room.leave(is_host);
+        room.leave(is_host, &tx);
         return;
     }
     let mut closed_rx = session.closed_tx.subscribe();
     if *closed_rx.borrow() {
-        room.leave(is_host);
+        room.leave(is_host, &tx);
         return;
     }
     loop {
@@ -5494,7 +5497,7 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
             }
         }
     }
-    room.leave(is_host);
+    room.leave(is_host, &tx);
 }
 
 async fn stats_page(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
@@ -6363,13 +6366,17 @@ async fn serve_file_path(
         );
         return response;
     }
-    let use_client_cache = state
-        .client_cache
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, &content_type);
-    if let Some(cache_control) = normalize_cache_control(&metadata.cache_control) {
+    let use_client_cache = !rewrite_host_page
+        && state
+            .client_cache
+            .load(std::sync::atomic::Ordering::Relaxed);
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if !rewrite_host_page {
+        builder = builder.header(header::CONTENT_TYPE, &content_type);
+    }
+    if rewrite_host_page {
+        builder = builder.header(header::CACHE_CONTROL, "no-store");
+    } else if let Some(cache_control) = normalize_cache_control(&metadata.cache_control) {
         builder = builder.header(header::CACHE_CONTROL, cache_control);
     } else if use_client_cache {
         builder = builder.header(header::CACHE_CONTROL, "public,max-age=3600");
