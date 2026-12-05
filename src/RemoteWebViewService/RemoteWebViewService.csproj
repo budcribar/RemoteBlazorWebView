@@ -58,7 +58,63 @@
     <Platforms>x64;AnyCPU</Platforms>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>Based on ASP.NET Core 11.0.0 and maui 11.0.10. 11.0.1.1: all seven packages and both Roslyn source generators emit AnyCPU IL for native Windows ARM64 support; adds signed RemoteTicket authorization, per-agent token binding, session key protection, RPCD update forwarding/cancel, scheduled metrics/alerts/boot-time reporting, and relay security hardening. Upgrade the relay and the packages together. See RELEASE_NOTES.md in the repository.</PackageReleaseNotes>
+    <PackageReleaseNotes>Based on maui 11.0.0.2
+
+Changes since 11.0.0-rc2
+Add concurrency cancel-in-progress to CI workflows so repeated runs do not stack up
+Update SECURITY.md for private vulnerability reporting and enable CodeQL v3 on net11
+Revise security support versions and reporting process
+Propagate live activity_summary and activity_kind from Agent Heartbeat to AgentInfo
+Relay: pass the agent's simulated flag through to AgentInfo (#147)
+Photino host on Linux: net11.0 target, host page path, local-mode attach (#146)
+Auto-clear 'Voice call ended' status pill after 3.5s
+Never browser-cache/304 rewritten host HTML and allow mirror voice reconnections
+Route /voice/{id}/signal with any() so HTTP/2 Extended CONNECT WebSockets succeed
+Fix Rust relay voice: preserve mirror voice key before /app redirect, support HTTP/2 authority &amp; proxy host, handle WS Ping/Pong
+Use constant-time comparisons for owner credentials (#145)
+Handle Referer static-file fallback inside root_page/serve_file to avoid Axum router conflict
+Add Referer static-file fallback and graceful SIGTERM drain to Rust relay
+Fix all 6 High and key Medium Rust-vs-.NET relay parity gaps
+Simplify uninstall snapshot delivery.
+Skip the connect log's markup cleanup unless Debug is on.
+Split the health-check probe out of WaitAsync.
+Sort the image packages and build the Rust relay from the lockfile.
+Fix medium and low Rust relay parity gaps (#255, #256)
+Fix high-impact Rust relay security and lifecycle parity gaps (#253, #254)
+Complete remove_agent uninstalls when agent disconnects in Rust relay
+Allow authority-issued reset/replacement agent tokens in Rust relay
+Implement remote RPCD uninstall RPCs in Rust relay
+Add remote RPCD uninstall RPCs and relay tracking
+Fix HTTP/2 multi-cookie auth for SetPrimary/control handoff and forward participantEvents
+Add CORS to /health, report Rust version+commit, and populate Linux peak RSS
+Intercept mirror-scroll: in BrowserIpc::send_message so it never reaches the desktop Blazor IPC parser
+Enable HTTP/2 keepalive pings (30s/60s) on Rust relay for Railway TCP proxy
+Copy icons/ into Rust Dockerfile and switch reqwest to rustls-tls for distroless
+Add Railway Rust Dockerfile with .NET fallback, CI relay variable switch, and perf summary
+Add standalone rust/relay-bench concurrent scale benchmark
+Remove REMOTEWEBVIEW_GRPC_ADDR and GrpcBaseUri from relay and client controls; return MirrorWaitingPage HTML
+Export trusted dev cert PEM before Import-PfxCertificate and log health-check error
+Serve Rust relay HTTP, gRPC, and gRPC-Web on single HTTPS port and clean up 2-port client code
+Wait up to 60s for session registration in /app, /{id}, and /mirror handlers
+Replay message_history to attaching browsers and long-poll /wait/{id} in Rust relay
+Allow BrowserIPC.SendMessage to claim initial primary before ReceiveMessage and fix WPF ServerUri thread capture
+Fix Rust relay base href, file_tx startup wait, and plain-HTTP GrpcBaseUri discovery
+Default Windows tests relay to auto (Rust on codex/rust-server) and fix TestGrpcBaseUriPropertyLate
+Pass SelfContained=true during FilePOC Client restore
+Support running Windows tests workflow against Rust relay
+Fix RunTests.ps1 and test suite compatibility with Rust relay
+Route Rust test runs to the Rust relay
+Add net11 voice and service routes to Rust relay
+Checkpoint Rust relay conversion on net11
+Update solution configuration
+Enable Runtime Async for server and tests
+Pass the registration token through bound shutdown and split two complexity hotspots (#138)
+Relay: pass the agent's Windows architecture to Admin (#143)
+Add narrated .NET 10 / .NET 11 overview video (MP4) (net11) (#142)
+Update demo GIF for .NET 10 / .NET 11 and link narrated overview video (net11) (#140)
+Relay hardening: session-bound streams, restart control hand-back, authority URL checks (#137)
+
+Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2...05544526e8002b3f1856bad3b5c88fd32b1142e0</PackageReleaseNotes>
     <PackageProjectUrl>https://github.com/budcribar/RemoteBlazorWebView</PackageProjectUrl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='AzureNoAuth|x64'">
