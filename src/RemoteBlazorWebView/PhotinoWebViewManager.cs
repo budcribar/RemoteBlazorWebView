@@ -36,17 +36,19 @@ namespace PeakSWC.RemoteWebView
             _window = window ?? throw new ArgumentNullException(nameof(window));
             _window.WebMessageReceived += (sender, message) =>
             {
-                // On some platforms, we need to move off the browser UI thread
-                //Task.Factory.StartNew(message =>
-                Dispatcher.InvokeAsync(() =>
+                // Move off the browser UI thread, as Photino.Blazor does. MessageReceived queues each message on the
+                // dispatcher in order. Running it inline on the UI thread (Dispatcher.InvokeAsync from that thread)
+                // let the next message run while AttachPage was still awaiting, so on Linux the page never attached
+                // ("Cannot receive IPC messages when no page is attached").
+                Task.Factory.StartNew(m =>
                 {
                     // TODO: Fix this. Photino should ideally tell us the URL that the message comes from so we
                     // know whether to trust it. Currently it's hardcoded to trust messages from any source, including
                     // if the webview is somehow navigated to an external URL.
                     var messageOriginUrl = new Uri(AppBaseUri);
 
-                    MessageReceived(messageOriginUrl, (string)message!);
-                });//, message, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+                    MessageReceived(messageOriginUrl, (string)m!);
+                }, message, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
             };
         }
 
