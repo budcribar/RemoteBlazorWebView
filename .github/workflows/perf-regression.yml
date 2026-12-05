@@ -8,6 +8,10 @@
 
 name: Performance regression
 
+concurrency:
+  group: perf-regression-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [net11]
