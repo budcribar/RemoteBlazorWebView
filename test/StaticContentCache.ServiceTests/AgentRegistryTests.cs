@@ -465,6 +465,18 @@ public class AgentRegistryTests
         Assert.Equal(stored, registry.GetAgent("m-1")!.OsArchitecture);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Hello_says_whether_the_computer_is_simulated(bool simulated)
+    {
+        var registry = new AgentRegistry(new ManualTime());
+        var hello = Hello("m-1");
+        hello.Simulated = simulated;
+        registry.Register(hello, "10.0.0.1", null);
+        Assert.Equal(simulated, registry.GetAgent("m-1")!.Simulated);
+    }
+
     [Fact]
     public void Conditions_not_met_ends_the_launch()
     {
