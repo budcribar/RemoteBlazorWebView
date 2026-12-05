@@ -3390,11 +3390,18 @@ impl WebViewIpc for WebViewService {
             request: request.message,
         };
         {
-            if session.enable_mirrors && !message.request.starts_with("EndInvokeDotNet") {
-                let mut history = session.message_history.lock().await;
-                history.push(message.clone());
+            let mut history = session.message_history.lock().await;
+            if session.enable_mirrors {
+                if !message.request.starts_with("EndInvokeDotNet") {
+                    history.push(message.clone());
+                }
+                let _ = session.browser_messages.send(message);
+            } else if session.browser_messages.receiver_count() == 0 {
+                // Buffer startup messages that arrive before the primary browser opens ReceiveMessage.
+                history.push(message);
+            } else {
+                let _ = session.browser_messages.send(message);
             }
-            let _ = session.browser_messages.send(message);
         }
         Ok(GrpcResponse::new(SendMessageResponse {
             id: request.id,
@@ -3637,10 +3644,12 @@ impl BrowserIpc for BrowserService {
             }
         }
         let (history, mut messages) = {
+            let mut history = session.message_history.lock().await;
             let mut snapshot = if session.enable_mirrors {
-                session.message_history.lock().await.clone()
+                history.clone()
             } else {
-                Vec::new()
+                // Drain any startup messages buffered before the primary browser subscribed.
+                std::mem::take(&mut *history)
             };
             if session.enable_mirrors {
                 if let Some(scroll) = session.latest_scroll.lock().await.clone() {
@@ -3678,7 +3687,9 @@ impl BrowserIpc for BrowserService {
                 if closed {
                     break;
                 }
-                let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
+                let primary = session_for_stream.primary_client_id.read().await;
+                let is_primary = *primary == client_id || primary.is_empty();
+                drop(primary);
                 if !is_primary && (!session_for_stream.enable_mirrors || message.request.contains("EndInvokeDotNet")) {
                     continue;
                 }
@@ -3697,7 +3708,9 @@ impl BrowserIpc for BrowserService {
                     }
                     message = messages.recv() => match message {
                         Ok(message) => {
-                            let is_primary = *session_for_stream.primary_client_id.read().await == client_id;
+                            let primary = session_for_stream.primary_client_id.read().await;
+                            let is_primary = *primary == client_id || primary.is_empty();
+                            drop(primary);
                             let is_control_event = message.request.starts_with("primaryChanged:")
                                 || message.request.starts_with("participants:")
                                 || message.request.starts_with("restarting:");
