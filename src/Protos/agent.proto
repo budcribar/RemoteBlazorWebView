@@ -57,6 +57,7 @@ message AgentHello {
   int32 utc_offset_minutes = 14;             // the PC's local time minus UTC, in minutes, now (with daylight saving)
   PowerSource power_source = 15;             // on AC or on battery now; POWER_UNKNOWN on older agents
   string os_architecture = 16;               // Windows architecture: "x64" or "arm64" (not the agent process); empty on older agents
+  bool simulated = 17;                       // a simulated PC (RPCD's Simulator, docs/simulation.md): no real hardware behind it
 }
 
 message Heartbeat {
@@ -513,6 +514,7 @@ message AgentInfo {
   int32 utc_offset_minutes = 18;             // from the last hello or heartbeat
   PowerSource power_source = 19;             // from the last hello or heartbeat
   string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
+  bool simulated = 21;                       // from AgentHello: a simulated PC (RPCD's Simulator)
 }
 
 message AgentList {

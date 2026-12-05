@@ -272,6 +272,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.UtcOffsetMinutes = hello.UtcOffsetMinutes;
                 info.PowerSource = hello.PowerSource;
                 info.OsArchitecture = NormalizeArchitecture(hello.OsArchitecture);
+                info.Simulated = hello.Simulated;
 
                 if (latestRelease != null)
                     entry.Commands.Writer.TryWrite(new HubCommand { ReleaseAvailable = latestRelease.Clone() });
