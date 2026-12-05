@@ -363,7 +363,9 @@ namespace PeakSWC.RemoteWebView.Agents
                     || info.MetricsScheduleRevision != heartbeat.MetricsScheduleRevision
                     || info.AlertSettingsRevision != heartbeat.AlertSettingsRevision
                     || info.UtcOffsetMinutes != heartbeat.UtcOffsetMinutes
-                    || info.PowerSource != heartbeat.PowerSource;
+                    || info.PowerSource != heartbeat.PowerSource
+                    || info.ActivitySummary != heartbeat.ActivitySummary
+                    || info.ActivityKind != heartbeat.ActivityKind;
 
                 entry.Online = true;
                 entry.LastSeen = time.GetUtcNow();
@@ -375,6 +377,8 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.AlertSettingsRevision = heartbeat.AlertSettingsRevision;
                 info.UtcOffsetMinutes = heartbeat.UtcOffsetMinutes;
                 info.PowerSource = heartbeat.PowerSource;
+                info.ActivitySummary = heartbeat.ActivitySummary;
+                info.ActivityKind = heartbeat.ActivityKind;
 
                 // last_seen alone is refreshed by the periodic WatchAgents push; don't wake every watcher every 30 s per agent.
                 if (changedAnything)

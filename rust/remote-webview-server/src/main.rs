@@ -2624,7 +2624,9 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                                 || record.info.metrics_schedule_revision != heartbeat.metrics_schedule_revision
                                                 || record.info.alert_settings_revision != heartbeat.alert_settings_revision
                                                 || record.info.utc_offset_minutes != heartbeat.utc_offset_minutes
-                                                || record.info.power_source != heartbeat.power_source;
+                                                || record.info.power_source != heartbeat.power_source
+                                                || record.info.activity_summary != heartbeat.activity_summary
+                                                || record.info.activity_kind != heartbeat.activity_kind;
                                             record.info.signed_in_user = heartbeat.signed_in_user;
                                             record.info.session_running = heartbeat.session_running;
                                             record.info.session_id = heartbeat.session_id;
@@ -2633,6 +2635,8 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             record.info.alert_settings_revision = heartbeat.alert_settings_revision;
                                             record.info.utc_offset_minutes = heartbeat.utc_offset_minutes;
                                             record.info.power_source = heartbeat.power_source;
+                                            record.info.activity_summary = heartbeat.activity_summary;
+                                            record.info.activity_kind = heartbeat.activity_kind;
                                             record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
                                         }
                                     }

@@ -69,6 +69,8 @@ message Heartbeat {
   int64 alert_settings_revision = 6;    // as in AgentHello
   int32 utc_offset_minutes = 7;         // as in AgentHello
   PowerSource power_source = 8;         // as in AgentHello
+  string activity_summary = 9;          // short human-readable current activity (e.g. "Stress tests · 2/4 CPU Stress"), empty when idle
+  string activity_kind = 10;            // machine-readable kind: "", "check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics"
 }
 
 // Where the PC gets its power. A desktop with no battery reports POWER_AC.
@@ -515,6 +517,8 @@ message AgentInfo {
   PowerSource power_source = 19;             // from the last hello or heartbeat
   string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
   bool simulated = 21;                       // from AgentHello: a simulated PC (RPCD's Simulator)
+  string activity_summary = 22;              // from Heartbeat; short human-readable current activity, empty when idle
+  string activity_kind = 23;                 // from Heartbeat; machine-readable kind ("check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics", or "")
 }
 
 message AgentList {
