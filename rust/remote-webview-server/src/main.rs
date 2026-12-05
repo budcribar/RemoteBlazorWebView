@@ -2844,14 +2844,19 @@ async fn shutdown_session_inner(
     };
     if let Some(session) = removed {
         record_shutdown_reason(state, id, reason).await;
-        let _ = session
-            .create_tx
-            .send(Ok(WebMessageResponse {
-                response: "shutdown:".into(),
-                url: String::new(),
-                cookies: String::new(),
-            }))
-            .await;
+        if !session
+            .restart_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = session
+                .create_tx
+                .send(Ok(WebMessageResponse {
+                    response: "shutdown:".into(),
+                    url: String::new(),
+                    cookies: String::new(),
+                }))
+                .await;
+        }
         let _ = session.closed_tx.send(true);
         let _ = state.client_events.send(());
     }
@@ -3759,7 +3764,11 @@ impl BrowserIpc for BrowserService {
                     .is_some_and(|c| c.active_streams > 0)
             {
                 set_primary(&session_for_stream, &owner).await;
-            } else if was_primary {
+            } else if was_primary
+                && !session_for_stream
+                    .restart_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 shutdown_session_if_current(
                     &state_for_stream,
                     &stream_id,
