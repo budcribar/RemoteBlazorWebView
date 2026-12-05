@@ -47,8 +47,10 @@
     let generation = 0;
     let callId;
     let connectionTimeout;
+    let statusResetTimer;
 
     function display(next, text) {
+        clearTimeout(statusResetTimer);
         state = next;
         status.textContent = text;
         action.hidden = !(next === 'ringing' || (next === 'idle' && !host));
@@ -58,6 +60,12 @@
         mute.hidden = !mic;
         mute.textContent = mic?.getAudioTracks()[0]?.enabled === false ? 'Unmute' : 'Mute';
         notify();
+        if (next === 'idle' && text === 'Voice call ended') {
+            statusResetTimer = setTimeout(() => {
+                if (state === 'idle' && status.textContent === 'Voice call ended')
+                    display('idle', host ? 'Waiting for a voice call' : '');
+            }, 3500);
+        }
     }
 
     function snapshot() {
