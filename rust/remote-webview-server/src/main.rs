@@ -5038,7 +5038,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/favicon.ico", get(favicon))
         .route("/voice/client.js", get(voice_script))
         .route("/voice/{id}/host", get(voice_host_page))
-        .route("/voice/{id}/signal", get(voice_signal))
+        .route("/voice/{id}/signal", axum::routing::any(voice_signal))
         .route("/stats", get(stats_page))
         .route("/stats/reset", get(stats_reset))
         .route("/grpcbaseuri", get(grpc_base_uri))
