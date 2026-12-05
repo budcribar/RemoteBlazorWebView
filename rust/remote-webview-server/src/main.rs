@@ -5828,14 +5828,23 @@ async fn nested_refresh(
         .await;
     }
 
-    let _ = session
-        .create_tx
-        .send(Ok(WebMessageResponse {
-            response: "refreshed:".into(),
-            url: String::new(),
-            cookies: String::new(),
-        }))
-        .await;
+    if !session
+        .restart_requested
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let _ = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: "refreshed:".into(),
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
+        let _ = session.browser_messages.send(StringRequest {
+            id: id.clone(),
+            request: "restarting:".into(),
+        });
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut client_shutdown = false;
     loop {
@@ -5866,6 +5875,7 @@ async fn nested_refresh(
         );
         return Response::builder()
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(html))
             .unwrap_or_else(|_| {
                 text_response(
