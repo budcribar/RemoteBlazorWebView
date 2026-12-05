@@ -3764,18 +3764,24 @@ impl BrowserIpc for BrowserService {
                     .is_some_and(|c| c.active_streams > 0)
             {
                 set_primary(&session_for_stream, &owner).await;
-            } else if was_primary
-                && !session_for_stream
-                    .restart_requested
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                shutdown_session_if_current(
-                    &state_for_stream,
-                    &stream_id,
-                    &session_for_stream,
-                    "primary-disconnected",
-                )
-                .await;
+            } else if was_primary {
+                // On a browser reload, Chromium closes the gRPC-Web stream concurrently with
+                // issuing GET /{id}/...; give nested_refresh/root_page a brief window to set
+                // restart_requested and send "refreshed:" before we send "shutdown:".
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !*session_for_stream.closed_tx.borrow()
+                    && !session_for_stream
+                        .restart_requested
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    shutdown_session_if_current(
+                        &state_for_stream,
+                        &stream_id,
+                        &session_for_stream,
+                        "primary-disconnected",
+                    )
+                    .await;
+                }
             }
             broadcast_participants(&session_for_stream).await;
         });
