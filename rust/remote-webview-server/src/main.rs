@@ -5380,24 +5380,34 @@ async fn voice_host_page(
 async fn voice_signal(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    uri: http::Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response<Body> {
     let Ok(id) = Uuid::parse_str(&id) else {
         return text_response(StatusCode::NOT_FOUND, "Not found");
     };
-    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+    let host = headers
+        .get("x-forwarded-host")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| headers.get(header::HOST).and_then(|h| h.to_str().ok()))
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    let Some(host) = host else {
+        warn!(session_id = %id, "voice_signal rejected: missing Host/authority");
         return text_response(StatusCode::NOT_FOUND, "Not found");
     };
-    if headers
-        .get(header::ORIGIN)
-        .and_then(|h| h.to_str().ok())
-        .is_none_or(|o| !o.eq_ignore_ascii_case(&format!("https://{host}")))
-    {
+    let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok());
+    let expected_origin = format!("https://{host}");
+    if origin.is_none_or(|o| !o.eq_ignore_ascii_case(&expected_origin)) {
+        warn!(session_id = %id, origin = ?origin, expected = %expected_origin, "voice_signal rejected: origin mismatch");
         return text_response(StatusCode::NOT_FOUND, "Not found");
     }
     let session = state.sessions.read().await.get(&id.to_string()).cloned();
     let Some(session) = session.filter(|s| s.voice.is_some()) else {
+        warn!(session_id = %id, "voice_signal rejected: session missing or voice disabled");
         return text_response(StatusCode::NOT_FOUND, "Not found");
     };
     ws.max_message_size(16 * 1024)
@@ -5411,10 +5421,12 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
     };
     let handshake = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
     let Some(Ok(Message::Text(key))) = handshake.ok().flatten() else {
+        warn!(session_id = %session.id, "voice_socket closed: missing or invalid handshake key");
         return;
     };
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let Some(is_host) = room.join(&key, tx.clone()) else {
+        warn!(session_id = %session.id, "voice_socket closed: key rejected by VoiceRoom::join");
         return;
     };
     let stun = env::var("Voice__StunUrl")
@@ -5470,6 +5482,10 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
             }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) if text.len() <= 16*1024 => if !room.forward(is_host, &text, &tx) { break; },
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() { break; }
+                }
+                Some(Ok(Message::Pong(_))) => {}
                 _ => break,
             },
             outbound = rx.recv() => match outbound {
@@ -5643,17 +5659,6 @@ async fn start_app(
     if !owner_request && !remote_ticket_allows_session(&state, &headers, &session.group) {
         return session_access_denied(&state, &headers, &format!("/app/{id}"));
     }
-    let mut page_cookie = None;
-    if !owner_request {
-        if let Some(voice) = &session.voice {
-            let name = format!("rwv-voice-{id}");
-            if let Some(page_key) = voice.take_page_key(None) {
-                page_cookie = Some(format!(
-                    "{name}={page_key}; Path=/{id}; HttpOnly; Secure; SameSite=Lax; Max-Age=60"
-                ));
-            }
-        }
-    }
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
     }
@@ -5666,6 +5671,17 @@ async fn start_app(
             .unwrap_or_else(|_| {
                 text_response(StatusCode::CONFLICT, "This session is already in use.")
             });
+    }
+    let mut page_cookie = None;
+    if !owner_request {
+        if let Some(voice) = &session.voice {
+            let name = format!("rwv-voice-{id}");
+            if let Some(page_key) = voice.take_page_key(None) {
+                page_cookie = Some(format!(
+                    "{name}={page_key}; Path=/{id}; HttpOnly; Secure; SameSite=Lax; Max-Age=60"
+                ));
+            }
+        }
     }
     *session.captured_cookies.write().await =
         capture_cookies_json(&headers, state.authorization_enabled);
