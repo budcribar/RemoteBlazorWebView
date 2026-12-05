@@ -3800,10 +3800,7 @@ impl BrowserIpc for BrowserService {
                 .as_deref()
                 .and_then(|secret| read_remote_ticket(&ticket, secret))
         });
-        if request.is_primary
-            && request.sequence == 1
-            && session.primary_client_id.read().await.is_empty()
-        {
+        if request.is_primary && session.primary_client_id.read().await.is_empty() {
             if request.client_id.trim().is_empty()
                 || !browser_call_allowed(&self.state, &metadata, &session, None, None, None).await
             {
@@ -5584,7 +5581,9 @@ async fn wait_for_client(
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let session = loop {
-        if let Some(session) = state.sessions.read().await.get(&id).cloned() {
+        if let Some(session) = state.sessions.read().await.get(&id).cloned()
+            && session.file_tx.read().await.is_some()
+        {
             break Some(session);
         }
         if tokio::time::Instant::now() >= deadline {
