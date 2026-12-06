@@ -73,6 +73,13 @@ else
 
   prefix="${major}.0.0"
   suffix=""
+  props="$root/Directory.Build.props"
+  committed_prefix=""
+  committed_suffix=""
+  if [[ -f "$props" ]]; then
+    committed_prefix=$(sed -n 's:.*<VersionPrefix>\([^<]*\)</VersionPrefix>.*:\1:p' "$props" | head -n 1)
+    committed_suffix=$(sed -n 's:.*<VersionSuffix>\([^<]*\)</VersionSuffix>.*:\1:p' "$props" | head -n 1)
+  fi
   # SDK tokens use a dot (rc.2, preview.5). Published packages do not (rc2, preview5, pre).
   if [[ "$sdk" =~ -(preview|rc|alpha|beta|pre)\.([0-9]+) ]]; then
     suffix="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
@@ -80,6 +87,14 @@ else
     suffix="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
   elif [[ "$sdk" =~ -(preview|rc|alpha|beta|pre)([^0-9A-Za-z]|$) ]]; then
     suffix="${BASH_REMATCH[1]}"
+  elif [[ -n "$committed_prefix" ]]; then
+    # GA SDK: the committed version is the release version (doc/ReleaseProcess.md, "Version rule").
+    if [[ "${committed_prefix%%.*}" != "$major" ]]; then
+      echo "Line $line expects major $major but Directory.Build.props has VersionPrefix $committed_prefix" >&2
+      exit 2
+    fi
+    prefix="$committed_prefix"
+    suffix="${committed_suffix//./}"
   fi
   apply_patch
 fi
