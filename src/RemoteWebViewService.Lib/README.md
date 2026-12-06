@@ -9,7 +9,7 @@ RemoteBlazorWebView UI in a local browser or a WebView2 iframe without a separat
 ```csharp
 using PeakSWC.RemoteWebView;
 
-// Loopback, plain HTTP, free ports. Returns once Kestrel is listening; does not block.
+// Loopback, one HTTPS port (its own certificate), free port. Returns once Kestrel is listening; does not block.
 await using var server = await RemoteWebViewServer.StartAsync(new RemoteWebViewServerOptions
 {
     MaxClients = 1,
@@ -17,17 +17,22 @@ await using var server = await RemoteWebViewServer.StartAsync(new RemoteWebViewS
     ConfigureLogging = lb => lb.AddDebug(),                 // optional; default is silent
 });
 
-blazorWebView.ServerUri = server.BaseUri;      // browsers: http://127.0.0.1:<port>/
-blazorWebView.GrpcBaseUri = server.GrpcUri;    // native gRPC client: http://127.0.0.1:<grpcPort>/
+TrustedServerCertificates.Add(server.CertificateHash); // the server's own self-signed certificate (RemoteWebView package)
+blazorWebView.ServerUri = server.BaseUri;      // browsers and the native gRPC client: https://127.0.0.1:<port>/
 // The page for a client is new Uri(server.BaseUri, $"app/{blazorWebView.Id}")
 
 await server.StopAsync();                      // or dispose
 ```
 
 - `Port = 0` (the default) binds a free port; read the real one from `server.Port` / `server.BaseUri`.
-- Plain HTTP is allowed only on a loopback address, so no development certificate is needed. Without TLS
-  there is no ALPN, so browsers (HTTP/1.1, gRPC-Web) and the native gRPC client (HTTP/2) get separate ports.
-  Set `UseHttps = true` (dev certificate) or `Certificate` to serve both on one HTTPS port.
+- Always HTTPS on one port: ALPN gives browsers HTTP/1.1 (and gRPC-Web) and the native gRPC client HTTP/2. Plain HTTP
+  can't do both on one port, and the client's two-way streams can't use gRPC-Web, so there is no plain-HTTP mode.
+- By default the server makes a fresh self-signed certificate for its loopback address each start. Nothing trusts it
+  except clients told `server.CertificateHash`: `TrustedServerCertificates.Add(hash)` makes the native client, its health
+  check and a RemoteBlazorWebView WPF window's WebView2 (for a page that frames the relay) accept it; another process,
+  such as a `RemoteComponentHost`, gets it as `RemoteComponentHostOptions.ServerCertificateHash`; `server.CreateHttpHandler()`
+  gives an `HttpClient` handler that accepts it. Set `UseHttps = true` for the ASP.NET Core development certificate
+  (browsers that trust it, e.g. a page opened in the user's browser) or `Certificate` for your own.
 - The embedded host does not change the current directory or thread pool, does not read the host app's
   `appsettings.json` or environment variables, and does not hook Ctrl+C or process exit.
 - `MaxClients` limits concurrent RemoteWebView clients (a new `CreateWebView` gets 503 / `Unavailable`);

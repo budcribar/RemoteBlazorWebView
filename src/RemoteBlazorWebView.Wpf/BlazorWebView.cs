@@ -185,10 +185,31 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
         public override WebView2WebViewManager CreateWebViewManager(IWebView2 webview, IServiceProvider services, Dispatcher dispatcher, IFileProvider fileProvider, JSComponentConfigurationStore store, string hostPageRelativePath,string hostPagePathWithinFileProvider, Action<UrlLoadingEventArgs> externalNavigationStarting,Action<BlazorWebViewInitializingEventArgs> blazorWebViewInitializing, Action<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized,ILogger logger)
         {
+            var initialized = blazorWebViewInitialized;
+            blazorWebViewInitialized = args =>
+            {
+                AcceptTrustedServerCertificates(webview.CoreWebView2);
+                initialized(args);
+            };
             if (ServerUri == null)
                 return new WebView2WebViewManager(webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized,logger);
             else
                 return new RemoteWebView2Manager(this,webview, services, dispatcher, fileProvider,store, hostPageRelativePath, hostPagePathWithinFileProvider,externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized, logger);
+        }
+
+        /// <summary>
+        /// A page in this WebView (or a frame in it) on a server whose certificate the app trusts by hash (TrustedServerCertificates, e.g.
+        /// an embedded relay's own certificate) loads instead of showing a certificate error.
+        /// </summary>
+        private static void AcceptTrustedServerCertificates(CoreWebView2? core)
+        {
+            if (core is null) return;
+            core.ServerCertificateErrorDetected += (_, e) =>
+            {
+                using var certificate = e.ServerCertificate.ToX509Certificate2();
+                if (TrustedServerCertificates.Contains(certificate))
+                    e.Action = CoreWebView2ServerCertificateErrorAction.AlwaysAllow;
+            };
         }
 
         private string? _voiceHostKey;

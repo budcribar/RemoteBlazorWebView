@@ -23,7 +23,10 @@ namespace PeakSWC.RemoteWebView
             if (!TryGetHealthUri(healthCheckUrl, timeoutSeconds, out var uri))
                 return false;
 
-            using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            using var httpClient = new HttpClient(new SocketsHttpHandler
+            {
+                SslOptions = { RemoteCertificateValidationCallback = TrustedServerCertificates.Validate },
+            }) { Timeout = TimeSpan.FromSeconds(2) };
             httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
             var timeout = TimeSpan.FromSeconds(timeoutSeconds);

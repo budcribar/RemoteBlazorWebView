@@ -470,7 +470,14 @@ public class RemoteTicketTests
     }
 
     private static HttpClient Client(EmbeddedRemoteWebViewServer server) =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false }) { BaseAddress = server.BaseUri };
+        new(WithoutRedirects(server.CreateHttpHandler())) { BaseAddress = server.BaseUri };
+
+    private static SocketsHttpHandler WithoutRedirects(SocketsHttpHandler handler)
+    {
+        handler.AllowAutoRedirect = false;
+        handler.UseCookies = false;
+        return handler;
+    }
 
     private sealed class ManualTime(DateTimeOffset utc) : TimeProvider
     {

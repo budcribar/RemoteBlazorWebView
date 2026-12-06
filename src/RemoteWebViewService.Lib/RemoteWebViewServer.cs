@@ -162,7 +162,7 @@ namespace PeakSWC.RemoteWebView
 
         #region Embedded
 
-        /// <summary>Starts the service in this process on loopback, plain HTTP, on a free port.</summary>
+        /// <summary>Starts the service in this process on loopback, HTTPS with its own certificate, on a free port.</summary>
         public static Task<EmbeddedRemoteWebViewServer> StartAsync(int port = 0, int maxNumClients = int.MaxValue, IEnumerable<string>? frameAncestors = null, CancellationToken cancellationToken = default) =>
             StartAsync(new RemoteWebViewServerOptions { Port = port, MaxClients = maxNumClients, FrameAncestors = frameAncestors?.ToList() ?? [] }, cancellationToken);
 
@@ -176,9 +176,12 @@ namespace PeakSWC.RemoteWebView
             ArgumentNullException.ThrowIfNull(options);
             options.Validate();
 
-            bool https = options.UseHttps || options.Certificate != null;
+            // Always TLS: one port serves browsers (HTTP/1.1, gRPC-Web) and the native gRPC client (HTTP/2), picked by ALPN. Cleartext
+            // can't do both on one port (Kestrel answers h2c prior knowledge on an Http1AndHttp2 endpoint with HTTP_1_1_REQUIRED), and the
+            // native client's two-way streams can't use gRPC-Web. Without a certificate or the development one, the server makes its own.
+            var certificate = options.Certificate ?? (options.UseHttps ? null : EmbeddedCertificate.Create(options.Address));
             var bound = new BoundEndpoints();
-            var host = BuildEmbeddedHost(options, https, bound);
+            var host = BuildEmbeddedHost(options, certificate, bound);
             try
             {
                 await host.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -189,15 +192,13 @@ namespace PeakSWC.RemoteWebView
                 throw;
             }
 
-            // Kestrel writes the bound endpoint (real port when 0 was asked for) back into each ListenOptions.
-            Uri baseUri = ToUri(https ? "https" : "http", bound.Browser!);
-            Uri grpcUri = bound.Grpc != null ? ToUri("http", bound.Grpc) : baseUri;
-            return new EmbeddedRemoteWebViewServer(host, baseUri, grpcUri);
+            // Kestrel writes the bound endpoint (real port when 0 was asked for) back into the ListenOptions.
+            return new EmbeddedRemoteWebViewServer(host, ToUri("https", bound.Browser!), certificate);
         }
 
-        private static IHost BuildEmbeddedHost(RemoteWebViewServerOptions options, bool https, BoundEndpoints bound)
+        private static IHost BuildEmbeddedHost(RemoteWebViewServerOptions options, X509Certificate2? certificate, BoundEndpoints bound)
         {
-            var settings = EmbeddedSettings(options, https);
+            var settings = EmbeddedSettings(options);
             return new HostBuilder()
                 .UseContentRoot(AppContext.BaseDirectory)
                 .ConfigureHostConfiguration(c => c.AddInMemoryCollection(settings))
@@ -209,18 +210,18 @@ namespace PeakSWC.RemoteWebView
                 .ConfigureServices(services => AddEmbeddedServices(services, options))
                 .ConfigureWebHost(web =>
                 {
-                    web.UseKestrel(k => ConfigureEmbeddedKestrel(k, options, https, bound));
+                    web.UseKestrel(k => ConfigureEmbeddedKestrel(k, options, certificate, bound));
                     web.UseStartup<Startup>();
                 })
                 .Build();
         }
 
-        private static Dictionary<string, string?> EmbeddedSettings(RemoteWebViewServerOptions options, bool https)
+        private static Dictionary<string, string?> EmbeddedSettings(RemoteWebViewServerOptions options)
         {
             var settings = new Dictionary<string, string?>
             {
                 [EmbeddedKey] = "true",
-                [HttpsRedirectionKey] = https ? "true" : "false",
+                [HttpsRedirectionKey] = "true",
             };
             foreach (var kv in options.Configuration)
                 settings[kv.Key] = kv.Value;
@@ -239,42 +240,22 @@ namespace PeakSWC.RemoteWebView
             options.ConfigureTestServices?.Invoke(services);
         }
 
-        private static void ConfigureEmbeddedKestrel(KestrelServerOptions kestrel, RemoteWebViewServerOptions options, bool https, BoundEndpoints bound)
+        private static void ConfigureEmbeddedKestrel(KestrelServerOptions kestrel, RemoteWebViewServerOptions options, X509Certificate2? certificate, BoundEndpoints bound)
         {
             ConfigureKeepAlive(kestrel);
             kestrel.Listen(options.Address, options.Port, listen =>
             {
                 bound.Browser = listen;
-                if (https)
-                    ListenForHttps(listen, options.Certificate);
-                else
-                {
-                    // Cleartext has no ALPN, and Kestrel answers HTTP/2 prior knowledge on an Http1AndHttp2
-                    // endpoint with HTTP_1_1_REQUIRED. So browsers (HTTP/1.1, gRPC-Web) get this port and
-                    // the native gRPC client gets a second, HTTP/2-only (h2c) port below.
-                    listen.Protocols = HttpProtocols.Http1;
-                }
+                // TLS: ALPN picks HTTP/1.1 (browsers) or HTTP/2 (gRPC client) on one port.
+                listen.Protocols = HttpProtocols.Http1AndHttp2;
+                if (certificate != null) listen.UseHttps(certificate);
+                else listen.UseHttps(); // UseHttps: the ASP.NET Core development certificate
             });
-            if (!https)
-                kestrel.Listen(options.Address, options.GrpcPort, listen =>
-                {
-                    bound.Grpc = listen;
-                    listen.Protocols = HttpProtocols.Http2;
-                });
-        }
-
-        private static void ListenForHttps(ListenOptions listen, X509Certificate2? certificate)
-        {
-            // TLS: ALPN picks HTTP/1.1 (browsers) or HTTP/2 (gRPC client) on one port.
-            listen.Protocols = HttpProtocols.Http1AndHttp2;
-            if (certificate != null) listen.UseHttps(certificate);
-            else listen.UseHttps();
         }
 
         private sealed class BoundEndpoints
         {
             public ListenOptions? Browser { get; set; }
-            public ListenOptions? Grpc { get; set; }
         }
 
         private static Uri ToUri(string scheme, ListenOptions listen)
@@ -297,18 +278,13 @@ namespace PeakSWC.RemoteWebView
         public int Port { get; set; }
 
         /// <summary>
-        /// Plain HTTP only: port for the native gRPC client (HTTP/2 without TLS). 0 (the default) picks a free port;
-        /// read it back from <see cref="EmbeddedRemoteWebViewServer.GrpcUri"/>. Ignored with HTTPS, where one port serves both.
-        /// </summary>
-        public int GrpcPort { get; set; }
-
-        /// <summary>
-        /// Use HTTPS with the ASP.NET Core development certificate (or <see cref="Certificate"/>).
-        /// Defaults to false: plain HTTP, which is only allowed on a loopback <see cref="Address"/>.
+        /// Use the ASP.NET Core development certificate instead of one the server makes. The server always serves HTTPS; by default
+        /// (false, no <see cref="Certificate"/>) it makes its own self-signed certificate for <see cref="Address"/>, which only clients
+        /// told its hash trust (<see cref="EmbeddedRemoteWebViewServer.CertificateHash"/>).
         /// </summary>
         public bool UseHttps { get; set; }
 
-        /// <summary>Server certificate. Setting it implies <see cref="UseHttps"/>.</summary>
+        /// <summary>Server certificate (with its private key). Overrides <see cref="UseHttps"/>.</summary>
         public X509Certificate2? Certificate { get; set; }
 
         /// <summary>Maximum number of RemoteWebView clients (CreateWebView calls) at once. Extra clients get 503.</summary>
@@ -345,10 +321,9 @@ namespace PeakSWC.RemoteWebView
         internal void Validate()
         {
             ValidatePort(Port);
-            ValidateGrpcPort(GrpcPort);
             ValidateMaxClients(MaxClients);
             if (!UseHttps && Certificate == null && !IPAddress.IsLoopback(Address))
-                throw new InvalidOperationException($"Plain HTTP is only allowed on a loopback address; {Address} needs UseHttps or a Certificate.");
+                throw new InvalidOperationException($"The server's own certificate is only for a loopback address; {Address} needs UseHttps or a Certificate.");
             var invalidOrigin = FrameAncestors.FirstOrDefault(origin => origin != "'self'" && !Uri.IsWellFormedUriString(origin, UriKind.Absolute));
             if (invalidOrigin != null)
                 throw new InvalidOperationException($"Invalid origin: {invalidOrigin}");
@@ -358,12 +333,6 @@ namespace PeakSWC.RemoteWebView
         {
             if (port is < 0 or > 65535)
                 throw new ArgumentOutOfRangeException(nameof(port));
-        }
-
-        private static void ValidateGrpcPort(int grpcPort)
-        {
-            if (grpcPort is < 0 or > 65535)
-                throw new ArgumentOutOfRangeException(nameof(grpcPort));
         }
 
         private static void ValidateMaxClients(int maxClients)
@@ -379,24 +348,41 @@ namespace PeakSWC.RemoteWebView
         private readonly IHost host;
         private int stopped;
 
-        internal EmbeddedRemoteWebViewServer(IHost host, Uri baseUri, Uri grpcUri)
+        internal EmbeddedRemoteWebViewServer(IHost host, Uri baseUri, X509Certificate2? certificate)
         {
             this.host = host;
             BaseUri = baseUri;
-            GrpcUri = grpcUri;
+            CertificateHash = certificate?.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
         }
 
         /// <summary>
-        /// Address for browsers, with the bound port, e.g. http://127.0.0.1:53817/. Use it as ServerUri on the
-        /// RemoteBlazorWebView; the page for a client is BaseUri + "app/{id}".
+        /// The one address for browsers and the native gRPC client, with the bound port, e.g. https://127.0.0.1:53817/. Use it as
+        /// ServerUri on the RemoteBlazorWebView; the page for a client is BaseUri + "app/{id}".
         /// </summary>
         public Uri BaseUri { get; }
 
         /// <summary>
-        /// Address for the native gRPC client. Use it as GrpcBaseUri on the RemoteBlazorWebView. Over plain HTTP this
-        /// is a second, HTTP/2-only port; over HTTPS it equals <see cref="BaseUri"/>.
+        /// SHA-256 of the server's certificate (hex, as X509Certificate2.GetCertHashString gives it), or null with the development
+        /// certificate. The server's own certificate is self-signed: clients trust it by this hash, e.g.
+        /// <c>TrustedServerCertificates.Add(server.CertificateHash)</c> in the RemoteWebView package, or a handler from
+        /// <see cref="CreateHttpHandler"/>.
         /// </summary>
-        public Uri GrpcUri { get; }
+        public string? CertificateHash { get; }
+
+        /// <summary>An HTTP handler that accepts this server's certificate (and certificates the system trusts).</summary>
+        public System.Net.Http.SocketsHttpHandler CreateHttpHandler()
+        {
+            var expected = CertificateHash;
+            return new System.Net.Http.SocketsHttpHandler
+            {
+                SslOptions =
+                {
+                    RemoteCertificateValidationCallback = (_, cert, _, errors) => errors == System.Net.Security.SslPolicyErrors.None
+                        || (expected != null && cert != null
+                            && string.Equals(cert.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256), expected, StringComparison.OrdinalIgnoreCase)),
+                },
+            };
+        }
 
         /// <summary>The browser port actually bound (useful when 0 was requested).</summary>
         public int Port => BaseUri.Port;

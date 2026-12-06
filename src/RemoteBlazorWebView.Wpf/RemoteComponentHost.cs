@@ -1,3 +1,4 @@
+using PeakSWC.RemoteWebView;
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -15,6 +16,12 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
     {
         /// <summary>The relay the app frames (e.g. an embedded RemoteWebViewServer's BaseUri).</summary>
         public required Uri ServerUri { get; init; }
+
+        /// <summary>
+        /// SHA-256 of the relay's certificate when the system doesn't trust it: an embedded relay's own certificate
+        /// (EmbeddedRemoteWebViewServer.CertificateHash). Added to <see cref="TrustedServerCertificates"/>.
+        /// </summary>
+        public string? ServerCertificateHash { get; init; }
 
         /// <summary>The client id the app frames: &lt;ServerUri&gt;/&lt;Id&gt;.</summary>
         public required Guid Id { get; init; }
@@ -79,6 +86,7 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         {
             ArgumentNullException.ThrowIfNull(options);
             var log = options.Log ?? (_ => { });
+            TrustedServerCertificates.Add(options.ServerCertificateHash);
             try
             {
                 if (options.WebViewDataFolder is { } data)

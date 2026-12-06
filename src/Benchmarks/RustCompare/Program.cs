@@ -52,7 +52,7 @@ static async Task<object> MeasureStatic(RunningServer server, bool useClientCach
     string id = Guid.NewGuid().ToString();
     using var channel = GrpcChannel.ForAddress(server.GrpcUrl, new GrpcChannelOptions
     {
-        HttpHandler = new SocketsHttpHandler { EnableMultipleHttp2Connections = true, UseCookies = false }
+        HttpHandler = RunningServer.Handler()
     });
     using var createCall = new WebViewIPC.WebViewIPCClient(channel).CreateWebView(new CreateWebViewRequest
     {
@@ -72,7 +72,7 @@ static async Task<object> MeasureStatic(RunningServer server, bool useClientCach
         new WebViewIPC.WebViewIPCClient(channel), Guid.Parse(id), "index.html", provider,
         ex => clientError = ex, NullLogger.Instance, BenchmarkStaticCacheControl);
     sync.HandleServerRequests(CancellationToken.None);
-    using var http = new HttpClient(new SocketsHttpHandler()) { BaseAddress = new Uri(server.HttpUrl) };
+    using var http = new HttpClient(RunningServer.Handler()) { BaseAddress = new Uri(server.HttpUrl) };
     var etags = new Dictionary<string, string>(StringComparer.Ordinal);
     await WaitUntilReady(http, id, () => clientError);
 
@@ -196,7 +196,7 @@ static async Task<object> MeasureFileWatcher(string kind, string path)
     {
         using var channel = GrpcChannel.ForAddress(server.GrpcUrl, new GrpcChannelOptions
         {
-            HttpHandler = new SocketsHttpHandler { EnableMultipleHttp2Connections = true, UseCookies = false }
+            HttpHandler = RunningServer.Handler()
         });
         var samples = new List<double>(9);
         for (int iteration = 0; iteration < 9; iteration++)
@@ -248,7 +248,7 @@ static async Task<object> MeasureClientIpc(string kind, string path)
     await using var server = await RunningServer.StartAsync(kind, path, clientCache: false);
     using var channel = GrpcChannel.ForAddress(server.GrpcUrl, new GrpcChannelOptions
     {
-        HttpHandler = new SocketsHttpHandler { EnableMultipleHttp2Connections = true, UseCookies = false }
+        HttpHandler = RunningServer.Handler()
     });
     var client = new ClientIPC.ClientIPCClient(channel);
     var agentAdmin = new AgentAdmin.AgentAdminClient(channel);
@@ -297,7 +297,7 @@ static async Task<object> MeasureServerCache(string kind, string path)
     string id = Guid.NewGuid().ToString();
     using var channel = GrpcChannel.ForAddress(server.GrpcUrl, new GrpcChannelOptions
     {
-        HttpHandler = new SocketsHttpHandler { EnableMultipleHttp2Connections = true, UseCookies = false }
+        HttpHandler = RunningServer.Handler()
     });
     using var createCall = new WebViewIPC.WebViewIPCClient(channel).CreateWebView(new CreateWebViewRequest
     {
@@ -310,7 +310,7 @@ static async Task<object> MeasureServerCache(string kind, string path)
     var sync = new ClientFileSyncManager(new WebViewIPC.WebViewIPCClient(channel), Guid.Parse(id), "index.html", provider,
         ex => clientError = ex, NullLogger.Instance, BenchmarkStaticCacheControl);
     sync.HandleServerRequests(CancellationToken.None);
-    using var http = new HttpClient(new SocketsHttpHandler()) { BaseAddress = new Uri(server.HttpUrl) };
+    using var http = new HttpClient(RunningServer.Handler()) { BaseAddress = new Uri(server.HttpUrl) };
     await WaitUntilReady(http, id, () => clientError);
     var admin = new ClientIPC.ClientIPCClient(channel);
     await admin.SetCacheAsync(new CacheRequest { EnableServerCache = true });
@@ -396,12 +396,11 @@ sealed class RunningServer : IAsyncDisposable
 
     public static async Task<RunningServer> StartAsync(string kind, string executable, bool clientCache)
     {
-        var (httpPort, grpcPort) = FreePorts();
+        var httpPort = FreePort();
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
         if (kind == "aot")
         {
             start.ArgumentList.Add($"--http-port={httpPort}");
-            start.ArgumentList.Add($"--grpc-port={grpcPort}");
             start.ArgumentList.Add($"--client-cache={clientCache}");
         }
         else
@@ -411,11 +410,13 @@ sealed class RunningServer : IAsyncDisposable
         }
         var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {kind} server.");
         var stderrTask = Drain(process.StandardError);
-        string httpUrl = $"http://127.0.0.1:{httpPort}/";
-        string grpcUrl = kind == "aot" ? $"http://127.0.0.1:{grpcPort}" : $"http://127.0.0.1:{httpPort}";
+        // The embedded .NET server is HTTPS-only (its own self-signed certificate, which Handler() accepts); the Rust relay runs plain here.
+        string scheme = kind == "aot" ? "https" : "http";
+        string httpUrl = $"{scheme}://127.0.0.1:{httpPort}/";
+        string grpcUrl = $"{scheme}://127.0.0.1:{httpPort}";
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
+            using var http = new HttpClient(Handler()) { Timeout = TimeSpan.FromMilliseconds(500) };
             var until = Stopwatch.StartNew();
             while (until.Elapsed < TimeSpan.FromSeconds(30))
             {
@@ -446,17 +447,22 @@ sealed class RunningServer : IAsyncDisposable
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static (int Http, int Grpc) FreePorts()
+    private static int FreePort()
     {
         using var http = new TcpListener(IPAddress.Loopback, 0);
-        using var grpc = new TcpListener(IPAddress.Loopback, 0);
         http.Start();
-        grpc.Start();
-        var ports = (((IPEndPoint)http.LocalEndpoint).Port, ((IPEndPoint)grpc.LocalEndpoint).Port);
+        var port = ((IPEndPoint)http.LocalEndpoint).Port;
         http.Stop();
-        grpc.Stop();
-        return ports;
+        return port;
     }
+
+    /// <summary>Benchmark only, on loopback: accepts the embedded server's self-signed certificate without pinning it.</summary>
+    public static SocketsHttpHandler Handler() => new()
+    {
+        EnableMultipleHttp2Connections = true,
+        UseCookies = false,
+        SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
+    };
 
     public async ValueTask DisposeAsync()
     {

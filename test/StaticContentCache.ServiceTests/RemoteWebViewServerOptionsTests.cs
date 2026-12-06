@@ -14,14 +14,6 @@ public class RemoteWebViewServerOptionsTests
     }
 
     [Fact]
-    public void Validate_rejects_a_grpc_port_outside_the_tcp_range()
-    {
-        var options = new RemoteWebViewServerOptions { GrpcPort = -1 };
-        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => options.Validate());
-        Assert.Equal("grpcPort", ex.ParamName);
-    }
-
-    [Fact]
     public void Validate_rejects_fewer_than_one_client()
     {
         var options = new RemoteWebViewServerOptions { MaxClients = 0 };

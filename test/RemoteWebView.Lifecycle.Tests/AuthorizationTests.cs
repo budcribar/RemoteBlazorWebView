@@ -32,7 +32,14 @@ public class AuthorizationTests
     }
 
     private static HttpClient Http(EmbeddedRemoteWebViewServer server) =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false }) { BaseAddress = server.BaseUri };
+        new(WithoutRedirects(server.CreateHttpHandler())) { BaseAddress = server.BaseUri };
+
+    private static SocketsHttpHandler WithoutRedirects(SocketsHttpHandler handler)
+    {
+        handler.AllowAutoRedirect = false;
+        handler.UseCookies = false;
+        return handler;
+    }
 
     private static async Task<HttpResponseMessage> Get(HttpClient http, string path, string? user = null, string? cookie = null)
     {
@@ -182,7 +189,7 @@ public class AuthorizationTests
     {
         var (server, state) = await StartAsync(new FakeAuthorization());
         await using var _ = server;
-        using var channel = GrpcChannel.ForAddress(server.GrpcUri, new GrpcChannelOptions { HttpHandler = new SocketsHttpHandler() });
+        using var channel = GrpcChannel.ForAddress(server.BaseUri, new GrpcChannelOptions { HttpHandler = server.CreateHttpHandler() });
         var browser = new Client.BrowserIPC.BrowserIPCClient(channel);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
