@@ -80,7 +80,7 @@ namespace PeakSWC.RemoteWebView
 
         #region private
 
-        private bool disconnectedFired = false;
+        private int disconnectedFired;
         private readonly object bootLock = new();
         private WebViewIPC.WebViewIPCClient? client = null;
         private readonly CancellationTokenSource cts = new();
@@ -241,6 +241,9 @@ namespace PeakSWC.RemoteWebView
                         {
                             lock (bootLock)
                             {
+                                // A refresh owns teardown from here on: prevent Shutdown()/cts.Cancel() stream errors
+                                // (Ping/FileSync) from racing ahead with FireDisconnected before Refreshed can restart the app.
+                                Interlocked.Exchange(ref disconnectedFired, 1);
                                 Shutdown();
                                 FireRefreshed();
                                 logger.LogDebug("Service refreshed. Connection shut down.");
@@ -431,8 +434,7 @@ namespace PeakSWC.RemoteWebView
 
         void FireDisconnected(Exception exception)
         {
-            if (disconnectedFired) return;
-            disconnectedFired = true;
+            if (Interlocked.Exchange(ref disconnectedFired, 1) != 0) return;
             Dispatcher?.InvokeAsync(() => blazorWebView.FireDisconnected(new DisconnectedEventArgs(blazorWebView.Id, blazorWebView.ServerUri!, exception)));
         }
 

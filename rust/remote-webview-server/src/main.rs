@@ -3485,16 +3485,20 @@ impl WebViewIpc for WebViewService {
             let ping_timeout = Duration::from_secs(60);
             loop {
                 let next_msg = tokio::time::timeout(ping_timeout, inbound.message()).await;
-                let Ok(Ok(Some(message))) = next_msg else {
-                    if let Some(ref id) = bound_id {
-                        let _ = tx
-                            .send(Ok(PingMessageResponse {
-                                id: id.clone(),
-                                cancelled: true,
-                            }))
-                            .await;
+                let message = match next_msg {
+                    Ok(Ok(Some(message))) => message,
+                    Err(_) => {
+                        if let Some(ref id) = bound_id {
+                            let _ = tx
+                                .send(Ok(PingMessageResponse {
+                                    id: id.clone(),
+                                    cancelled: true,
+                                }))
+                                .await;
+                        }
+                        break;
                     }
-                    break;
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
                 };
                 if let Some(ref existing) = bound_id {
                     if existing != &message.id {
@@ -3535,24 +3539,12 @@ impl WebViewIpc for WebViewService {
                 }
                 if let Some(ref mut rx_closed) = closed_rx {
                     if *rx_closed.borrow() {
-                        let _ = tx
-                            .send(Ok(PingMessageResponse {
-                                id: message.id,
-                                cancelled: true,
-                            }))
-                            .await;
                         break;
                     }
                     let interval = state.ping_interval;
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {}
                         _ = rx_closed.changed() => {
-                            let _ = tx
-                                .send(Ok(PingMessageResponse {
-                                    id: message.id,
-                                    cancelled: true,
-                                }))
-                                .await;
                             break;
                         }
                     }

@@ -66,6 +66,7 @@ namespace PeakSWC.RemoteBlazorWebView
 		private readonly Task<bool> _webviewReadyTask;
 		private readonly string _contentRootRelativeToAppRoot;
 		volatile bool _isDisposing;
+		private int _navigationVersion;
 
 #if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
 		private protected CoreWebView2Environment? _coreWebView2Environment;
@@ -202,18 +203,20 @@ namespace PeakSWC.RemoteBlazorWebView
 		/// <inheritdoc />
 		public void NavigateToString(string htmlContent)
         {
+            var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
-                await _webviewReadyTask;
-                _webview.NavigateToString(htmlContent);
+                if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    _webview.NavigateToString(htmlContent);
             });
         }
         /// <summary>Loads a URL in this control's WebView once it is initialized (CoreWebView2 is null until then).</summary>
         public void NavigateToUrl(Uri url)
         {
+            var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
-                if (await _webviewReadyTask)
+                if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.CoreWebView2.Navigate(url.AbsoluteUri);
             });
         }
