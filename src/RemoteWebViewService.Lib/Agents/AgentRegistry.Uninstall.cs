@@ -142,21 +142,10 @@ namespace PeakSWC.RemoteWebView.Agents
                 if (!TryVisibleAgentNoLock(machineId, groupScope, out var entry, out var missing))
                     return new UninstallWatch(null, NotFound: true, Error: missing);
 
-                bool specific = !string.IsNullOrEmpty(requestId);
-                UninstallEntry? uninstall = null;
-                if (specific)
-                {
-                    if (uninstalls.TryGetValue(requestId!, out var found))
-                    {
-                        if (!string.Equals(found.MachineId, entry.MachineId, StringComparison.OrdinalIgnoreCase))
-                            return new UninstallWatch(null, NotFound: true, Error: UnknownAgentError);
-                        uninstall = found;
-                    }
-                }
-                else if (!string.IsNullOrEmpty(entry.LatestUninstallRequestId)
-                    && uninstalls.TryGetValue(entry.LatestUninstallRequestId, out var latest))
-                    uninstall = latest;
+                if (!TryWatchedUninstallNoLock(entry, requestId, out var uninstall, out var rejected))
+                    return rejected;
 
+                bool specific = !string.IsNullOrEmpty(requestId);
                 bool replayed = uninstall != null && !string.IsNullOrEmpty(uninstall.Latest.Stage);
                 bool online = entry.Online && entry.ConnectionId != 0;
                 if (!replayed && !online)
@@ -165,40 +154,78 @@ namespace PeakSWC.RemoteWebView.Agents
                 var channel = Channel.CreateUnbounded<UninstallRpcdProgress>();
                 if (replayed)
                     channel.Writer.TryWrite(uninstall!.Latest);
-                if (replayed && IsUninstallTerminal(uninstall!.Latest))
-                {
-                    channel.Writer.TryComplete();
-                    return new UninstallWatch(new UninstallSubscription(channel.Reader, replayed: true, () => { }));
-                }
+                if (FinishedReplay(channel, uninstall, replayed) is { } finished)
+                    return finished;
 
-                if (specific)
-                {
-                    uninstall ??= new UninstallEntry(requestId!, entry.MachineId) { Group = entry.Group, Updated = time.GetUtcNow() };
-                    uninstalls[uninstall.RequestId] = uninstall;
-                    uninstall.Subscribers.Add(channel);
-                }
-                else
-                    entry.UninstallWatchers.Add(channel);
-
+                AttachUninstallWatchNoLock(entry, ref uninstall, requestId, channel);
                 if (online)
                     QueueUninstallStatusNoLock(entry, specific ? requestId! : string.Empty);
 
                 string watchedId = uninstall?.RequestId ?? string.Empty;
-                return new UninstallWatch(new UninstallSubscription(channel.Reader, replayed, () =>
-                {
-                    lock (gate)
-                    {
-                        if (specific)
-                        {
-                            if (uninstalls.TryGetValue(watchedId, out var current))
-                                current.Subscribers.Remove(channel);
-                        }
-                        else
-                            entry.UninstallWatchers.Remove(channel);
-                    }
-                    channel.Writer.TryComplete();
-                }));
+                return new UninstallWatch(new UninstallSubscription(channel.Reader, replayed,
+                    () => ReleaseUninstallWatch(specific, watchedId, entry, channel)));
             }
+        }
+
+        /// <summary>The stored uninstall for this watch. A request id for another machine is rejected.</summary>
+        private bool TryWatchedUninstallNoLock(AgentEntry entry, string? requestId, out UninstallEntry? uninstall, out UninstallWatch rejected)
+        {
+            uninstall = null;
+            rejected = null!;
+            if (!string.IsNullOrEmpty(requestId))
+            {
+                if (uninstalls.TryGetValue(requestId, out var found))
+                {
+                    if (!string.Equals(found.MachineId, entry.MachineId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejected = new UninstallWatch(null, NotFound: true, Error: UnknownAgentError);
+                        return false;
+                    }
+                    uninstall = found;
+                }
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(entry.LatestUninstallRequestId)
+                && uninstalls.TryGetValue(entry.LatestUninstallRequestId, out var latest))
+                uninstall = latest;
+            return true;
+        }
+
+        private static UninstallWatch? FinishedReplay(Channel<UninstallRpcdProgress> channel, UninstallEntry? uninstall, bool replayed)
+        {
+            if (!replayed || !IsUninstallTerminal(uninstall!.Latest))
+                return null;
+            channel.Writer.TryComplete();
+            return new UninstallWatch(new UninstallSubscription(channel.Reader, replayed: true, () => { }));
+        }
+
+        private void AttachUninstallWatchNoLock(AgentEntry entry, ref UninstallEntry? uninstall, string? requestId, Channel<UninstallRpcdProgress> channel)
+        {
+            if (!string.IsNullOrEmpty(requestId))
+            {
+                uninstall ??= new UninstallEntry(requestId, entry.MachineId) { Group = entry.Group, Updated = time.GetUtcNow() };
+                uninstalls[uninstall.RequestId] = uninstall;
+                uninstall.Subscribers.Add(channel);
+                return;
+            }
+
+            entry.UninstallWatchers.Add(channel);
+        }
+
+        private void ReleaseUninstallWatch(bool specific, string watchedId, AgentEntry entry, Channel<UninstallRpcdProgress> channel)
+        {
+            lock (gate)
+            {
+                if (specific)
+                {
+                    if (uninstalls.TryGetValue(watchedId, out var current))
+                        current.Subscribers.Remove(channel);
+                }
+                else
+                    entry.UninstallWatchers.Remove(channel);
+            }
+            channel.Writer.TryComplete();
         }
 
         /// <summary>Stores an uninstall snapshot from an agent and fans it out. Returns the stored copy, or null when ignored.</summary>
