@@ -255,7 +255,7 @@ namespace PeakSWC.RemoteWebView
                 }
                 finally
                 {
-                    delayCts.Cancel();
+                    await delayCts.CancelAsync().ConfigureAwait(false);
                 }
             }
 
