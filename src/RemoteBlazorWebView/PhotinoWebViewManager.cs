@@ -1,4 +1,4 @@
-﻿// Licensed to the .NET Foundation under one or more agreements.
+// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebView;
@@ -19,6 +20,12 @@ namespace PeakSWC.RemoteWebView
     public class PhotinoWebViewManager : WebViewManager
     {
         private readonly PhotinoWindow _window;
+        private readonly RenderAckFilter _renderAcks = new();
+        private readonly Channel<string> _webMessages = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false
+        });
 
         // On Windows, we can't use a custom scheme to host the initial HTML,
         // because webview2 won't let you do top-level navigation to such a URL.
@@ -34,22 +41,30 @@ namespace PeakSWC.RemoteWebView
             : base(provider, dispatcher, appBaseUri, fileProvider, jsComponents, hostPageRelativePath)
         {
             _window = window ?? throw new ArgumentNullException(nameof(window));
-            _window.WebMessageReceived += (sender, message) =>
-            {
-                // Move off the browser UI thread, as Photino.Blazor does. MessageReceived queues each message on the
-                // dispatcher in order. Running it inline on the UI thread (Dispatcher.InvokeAsync from that thread)
-                // let the next message run while AttachPage was still awaiting, so on Linux the page never attached
-                // ("Cannot receive IPC messages when no page is attached").
-                Task.Factory.StartNew(m =>
-                {
-                    // TODO: Fix this. Photino should ideally tell us the URL that the message comes from so we
-                    // know whether to trust it. Currently it's hardcoded to trust messages from any source, including
-                    // if the webview is somehow navigated to an external URL.
-                    var messageOriginUrl = new Uri(AppBaseUri);
+            _window.WebMessageReceived += OnWebMessageReceived;
 
-                    MessageReceived(messageOriginUrl, (string)m!);
-                }, message, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
-            };
+            // WebViewManager processes IPC on its dispatcher. Dispatching each native event through a separate task
+            // can reorder WebView messages (including render acknowledgements and event invocations). A single reader
+            // keeps Photino's native arrival order while still moving work off the browser UI thread, which is needed
+            // while AttachPage is awaiting initialization.
+            _ = Task.Run(ProcessWebMessagesAsync);
+        }
+
+        private void OnWebMessageReceived(object? sender, string message)
+        {
+            _webMessages.Writer.TryWrite(message);
+        }
+
+        private async Task ProcessWebMessagesAsync()
+        {
+            await foreach (var message in _webMessages.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                // TODO: Fix this. Photino should ideally tell us the URL that the message comes from so we
+                // know whether to trust it. Currently it's hardcoded to trust messages from any source, including
+                // if the webview is somehow navigated to an external URL.
+                foreach (var orderedMessage in _renderAcks.OnReceived(message))
+                    MessageReceived(new Uri(AppBaseUri), orderedMessage);
+            }
         }
 
         public Stream? HandleWebRequest(object sender, string schema, string url, out string? contentType)
@@ -85,7 +100,15 @@ namespace PeakSWC.RemoteWebView
 
         protected override void SendMessage(string message)
         {
+            _renderAcks.OnSending(message);
             _window.SendWebMessage(message);
+        }
+
+        protected override ValueTask DisposeAsyncCore()
+        {
+            _window.WebMessageReceived -= OnWebMessageReceived;
+            _webMessages.Writer.TryComplete();
+            return base.DisposeAsyncCore();
         }
     }
 }

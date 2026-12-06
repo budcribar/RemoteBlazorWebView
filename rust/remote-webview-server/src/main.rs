@@ -69,6 +69,11 @@ type UninstallOutbound = Pin<Box<dyn Stream<Item = Result<agent::UninstallRpcdPr
 type MetricsOutbound = Pin<Box<dyn Stream<Item = Result<agent::MetricsUpload, Status>> + Send>>;
 type AlertsOutbound = Pin<Box<dyn Stream<Item = Result<agent::AlertUpload, Status>> + Send>>;
 
+// A browser reload closes its IPC stream just before the HTTP refresh handler
+// can flag the session for restart. Keep that handoff short so a real browser
+// disconnect still shuts the app down promptly.
+const PRIMARY_STREAM_RESTART_HANDOFF: Duration = Duration::from_secs(2);
+
 struct BrowserClient {
     key: String,
     owner: bool,
@@ -104,6 +109,7 @@ struct Session {
     primary_client_id: RwLock<String>,
     owner_control_initialized: std::sync::atomic::AtomicBool,
     restart_requested: std::sync::atomic::AtomicBool,
+    restart_requested_notify: tokio::sync::Notify,
     refresh_armed: std::sync::atomic::AtomicBool,
     captured_cookies: RwLock<String>,
     controller_user_id: RwLock<Option<String>>,
@@ -3262,6 +3268,7 @@ impl WebViewIpc for WebViewService {
             primary_client_id: RwLock::new(String::new()),
             owner_control_initialized: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
+            restart_requested_notify: tokio::sync::Notify::new(),
             refresh_armed: std::sync::atomic::AtomicBool::new(false),
             captured_cookies: RwLock::new("{}".to_owned()),
             controller_user_id: RwLock::new(pinned_controller),
@@ -3768,7 +3775,20 @@ impl BrowserIpc for BrowserService {
                 // On a browser reload, Chromium closes the gRPC-Web stream concurrently with
                 // issuing GET /{id}/...; give nested_refresh/root_page a brief window to set
                 // restart_requested and send "refreshed:" before we send "shutdown:".
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !*session_for_stream.closed_tx.borrow()
+                    && !session_for_stream
+                        .restart_requested
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let mut closed_rx = session_for_stream.closed_tx.subscribe();
+                    let _ = tokio::time::timeout(PRIMARY_STREAM_RESTART_HANDOFF, async {
+                        tokio::select! {
+                            _ = session_for_stream.restart_requested_notify.notified() => {}
+                            _ = closed_rx.wait_for(|closed| *closed) => {}
+                        }
+                    })
+                    .await;
+                }
                 if !*session_for_stream.closed_tx.borrow()
                     && !session_for_stream
                         .restart_requested
@@ -4116,6 +4136,7 @@ impl BrowserIpc for BrowserService {
                 .restart_requested
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            session.restart_requested_notify.notify_one();
             let _ = session.browser_messages.send(StringRequest {
                 id: request.id.clone(),
                 request: "restarting:".into(),
@@ -5634,7 +5655,12 @@ async fn wait_for_client(
     {
         return session_access_denied(&state, &headers, &format!("/wait/{id}"));
     }
-    text_response(StatusCode::OK, "Wait completed")
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from("Wait completed"))
+        .unwrap_or_else(|_| text_response(StatusCode::OK, "Wait completed"))
 }
 
 async fn wait_for_session(state: &AppState, id: &str, timeout: Duration) -> Option<Arc<Session>> {
@@ -5838,6 +5864,7 @@ async fn nested_refresh(
         .restart_requested
         .swap(true, std::sync::atomic::Ordering::AcqRel)
     {
+        session.restart_requested_notify.notify_one();
         let _ = session
             .create_tx
             .send(Ok(WebMessageResponse {
@@ -5989,6 +6016,7 @@ async fn root_page(
             .restart_requested
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            session.restart_requested_notify.notify_one();
             let _ = session
                 .create_tx
                 .send(Ok(WebMessageResponse {
@@ -6033,6 +6061,7 @@ async fn root_page(
             );
             return Response::builder()
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
                 .body(Body::from(html))
                 .unwrap_or_else(|_| {
                     text_response(
