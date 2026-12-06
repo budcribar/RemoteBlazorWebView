@@ -12,14 +12,13 @@ bool clientCache = argsByName.TryGetValue("client-cache", out var cache) && bool
 var serverOptions = new RemoteWebViewServerOptions
 {
     Address = IPAddress.Loopback,
-    Port = Port("http-port"),
-    GrpcPort = Port("grpc-port"),
+    Port = Port("http-port"), // one HTTPS port (the server's own certificate) for browsers and the gRPC client
     MaxClients = 1000,
 };
 serverOptions.Configuration["RemoteFilesOptions:UseClientCache"] = clientCache.ToString();
 serverOptions.Configuration["FileWatcher:Enabled"] = "true";
 
 await using var server = await RemoteWebViewServer.StartAsync(serverOptions);
-Console.WriteLine($"{{\"server\":\"dotnet-aot\",\"http\":\"{server.BaseUri}\",\"grpc\":\"{server.GrpcUri}\",\"clientCache\":{clientCache.ToString().ToLowerInvariant()}}}");
+Console.WriteLine($"{{\"server\":\"dotnet-aot\",\"http\":\"{server.BaseUri}\",\"grpc\":\"{server.BaseUri}\",\"certificate\":\"{server.CertificateHash}\",\"clientCache\":{clientCache.ToString().ToLowerInvariant()}}}");
 Console.Out.Flush();
 await server.WaitForShutdownAsync();

@@ -20,42 +20,75 @@ public sealed class EmbeddedServerEnvCollection;
 public class EmbeddedServerTests
 {
     [Fact]
-    public async Task StartAsync_on_port_zero_binds_a_free_loopback_port_over_plain_http()
+    public async Task StartAsync_on_port_zero_binds_a_free_loopback_port_over_https_with_its_own_certificate()
     {
         await using var server = await RemoteWebViewServer.StartAsync();
 
         Assert.True(server.Port > 0);
-        Assert.Equal("http", server.BaseUri.Scheme);
+        Assert.Equal("https", server.BaseUri.Scheme);
         Assert.True(IPAddress.IsLoopback(IPAddress.Parse(server.BaseUri.Host)));
+        Assert.Matches("^[0-9A-F]{64}$", server.CertificateHash);
 
-        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { BaseAddress = server.BaseUri };
+        // Nothing trusts the server's own certificate by default.
+        using (var untrusting = new HttpClient { BaseAddress = server.BaseUri })
+            await Assert.ThrowsAsync<HttpRequestException>(() => untrusting.GetAsync("health"));
+
+        var handler = server.CreateHttpHandler();
+        handler.AllowAutoRedirect = false;
+        using var http = new HttpClient(handler) { BaseAddress = server.BaseUri };
         var health = await http.GetAsync("health");
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
 
-        // No redirect to https when serving plain HTTP.
         var contact = await http.GetAsync("");
         Assert.Equal(HttpStatusCode.OK, contact.StatusCode);
         Assert.StartsWith("text/html", contact.Content.Headers.ContentType?.ToString());
-
-        var grpcBase = await http.GetStringAsync("grpcbaseuri");
-        Assert.Contains($"http://{server.BaseUri.Authority}/", grpcBase);
     }
 
     [Fact]
-    public async Task Native_grpc_client_reaches_the_server_with_http2_prior_knowledge()
+    public async Task Each_start_makes_a_new_certificate()
+    {
+        await using var a = await RemoteWebViewServer.StartAsync();
+        await using var b = await RemoteWebViewServer.StartAsync();
+        Assert.NotEqual(a.CertificateHash, b.CertificateHash);
+
+        // A handler pinned to one server's certificate refuses the other's.
+        using var http = new HttpClient(a.CreateHttpHandler()) { BaseAddress = b.BaseUri };
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetAsync("health"));
+    }
+
+    [Fact]
+    public async Task Native_grpc_client_reaches_the_server_on_the_same_url_when_it_trusts_the_certificate()
     {
         await using var server = await RemoteWebViewServer.StartAsync();
 
-        // Plain HTTP: browsers and the native client get separate ports (no ALPN to pick HTTP/2 on one port).
-        Assert.NotEqual(server.BaseUri, server.GrpcUri);
-        Assert.Equal("http", server.GrpcUri.Scheme);
+        // The handler RemoteWebView.Client() uses: TrustedServerCertificates decides, against the one https:// address (HTTP/2 by ALPN).
+        Client.TrustedServerCertificates.Add(server.CertificateHash);
+        try
+        {
+            using var channel = GrpcChannel.ForAddress(server.BaseUri, new GrpcChannelOptions
+            {
+                HttpHandler = new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = Client.TrustedServerCertificates.Validate } },
+            });
+            var ipc = new Client.WebViewIPC.WebViewIPCClient(channel);
+            var ids = await ipc.GetIdsAsync(new Google.Protobuf.WellKnownTypes.Empty(), deadline: DateTime.UtcNow.AddSeconds(10));
+            Assert.Empty(ids.Responses);
+        }
+        finally { Client.TrustedServerCertificates.Remove(server.CertificateHash); }
 
-        // Same channel shape RemoteWebView.Client() uses, against an http:// address (h2c).
-        using var channel = GrpcChannel.ForAddress(server.GrpcUri, new GrpcChannelOptions { HttpHandler = new SocketsHttpHandler() });
-        var ipc = new Client.WebViewIPC.WebViewIPCClient(channel);
+        // Once it no longer trusts it, the call fails at the TLS handshake.
+        using var refused = GrpcChannel.ForAddress(server.BaseUri, new GrpcChannelOptions
+        {
+            HttpHandler = new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = Client.TrustedServerCertificates.Validate } },
+        });
+        var ex = await Assert.ThrowsAsync<RpcException>(async () =>
+            await new Client.WebViewIPC.WebViewIPCClient(refused).GetIdsAsync(new Google.Protobuf.WellKnownTypes.Empty(), deadline: DateTime.UtcNow.AddSeconds(10)));
+        Assert.IsType<System.Security.Authentication.AuthenticationException>(Inner(ex.Status.DebugException));
+    }
 
-        var ids = await ipc.GetIdsAsync(new Google.Protobuf.WellKnownTypes.Empty(), deadline: DateTime.UtcNow.AddSeconds(10));
-        Assert.Empty(ids.Responses);
+    private static Exception? Inner(Exception? ex)
+    {
+        while (ex is { InnerException: { } inner } && ex is not System.Security.Authentication.AuthenticationException) ex = inner;
+        return ex;
     }
 
     [Fact]
@@ -74,7 +107,7 @@ public class EmbeddedServerTests
 
             await WaitForPortReleaseAsync(port);
 
-            using var http = new HttpClient { BaseAddress = b.BaseUri };
+            using var http = new HttpClient(b.CreateHttpHandler()) { BaseAddress = b.BaseUri };
             Assert.Equal(HttpStatusCode.OK, (await http.GetAsync("health")).StatusCode);
         }
         finally
@@ -121,7 +154,7 @@ public class EmbeddedServerTests
     }
 
     [Fact]
-    public async Task Plain_http_is_refused_off_loopback()
+    public async Task The_servers_own_certificate_is_refused_off_loopback()
     {
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RemoteWebViewServer.StartAsync(new RemoteWebViewServerOptions { Address = IPAddress.Any }));
@@ -146,14 +179,14 @@ public class EmbeddedServerTests
         tcs.SetResult(new ServiceState(NullLogger<PeakSWC.RemoteWebView.RemoteWebViewService>.Instance, false) { Id = id, Markup = "", Group = "test" });
         clients[id] = tcs;
 
-        using var channel = GrpcChannel.ForAddress(server.GrpcUri);
+        using var channel = GrpcChannel.ForAddress(server.BaseUri, new GrpcChannelOptions { HttpHandler = server.CreateHttpHandler() });
         var ipc = new Client.WebViewIPC.WebViewIPCClient(channel);
         using var call = ipc.CreateWebView(new Client.CreateWebViewRequest { Id = Guid.NewGuid().ToString(), HtmlHostPath = "wwwroot/index.html", Markup = "", Group = "test" });
         var ex = await Assert.ThrowsAsync<RpcException>(() => call.ResponseStream.MoveNext());
         Assert.Equal(StatusCode.Unavailable, ex.StatusCode);
 
         // Other traffic is unaffected.
-        using var http = new HttpClient { BaseAddress = server.BaseUri };
+        using var http = new HttpClient(server.CreateHttpHandler()) { BaseAddress = server.BaseUri };
         Assert.Equal(HttpStatusCode.OK, (await http.GetAsync("health")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await http.GetAsync($"status/{id}")).StatusCode);
     }
@@ -162,7 +195,7 @@ public class EmbeddedServerTests
     public async Task FrameAncestors_sets_csp_on_html_and_checks_cross_origin_callers()
     {
         await using var server = await RemoteWebViewServer.StartAsync(frameAncestors: ["'self'", "https://host.example"]);
-        using var http = new HttpClient { BaseAddress = server.BaseUri };
+        using var http = new HttpClient(server.CreateHttpHandler()) { BaseAddress = server.BaseUri };
 
         var page = await http.GetAsync("");
         Assert.Equal("frame-ancestors 'self' https://host.example", string.Join(",", page.Headers.GetValues("Content-Security-Policy")));
@@ -174,7 +207,7 @@ public class EmbeddedServerTests
             return (await http.SendAsync(req)).StatusCode;
         }
 
-        Assert.Equal(HttpStatusCode.OK, await WithOrigin($"http://{server.BaseUri.Authority}")); // same origin
+        Assert.Equal(HttpStatusCode.OK, await WithOrigin($"https://{server.BaseUri.Authority}")); // same origin
         Assert.Equal(HttpStatusCode.OK, await WithOrigin("https://host.example"));
         Assert.Equal(HttpStatusCode.Forbidden, await WithOrigin("https://evil.example"));
         Assert.Equal(HttpStatusCode.Forbidden, await WithOrigin("null")); // opaque origin: off by default
@@ -188,7 +221,7 @@ public class EmbeddedServerTests
             FrameAncestors = ["https://host.example"],
             AllowOpaqueOrigin = true,
         });
-        using var http = new HttpClient { BaseAddress = server.BaseUri };
+        using var http = new HttpClient(server.CreateHttpHandler()) { BaseAddress = server.BaseUri };
 
         async Task<HttpStatusCode> WithOrigin(string origin)
         {
@@ -209,7 +242,7 @@ public class EmbeddedServerTests
     {
         // MaxClients == 1 is the single-client embedded host: AgentHub stays unmapped. MaxClients > 1 maps it.
         await using var server = await RemoteWebViewServer.StartAsync(new RemoteWebViewServerOptions { MaxClients = 1 });
-        using var http = new HttpClient(new SocketsHttpHandler()) { BaseAddress = server.GrpcUri };
+        using var http = new HttpClient(server.CreateHttpHandler()) { BaseAddress = server.BaseUri };
         using var req = new HttpRequestMessage(HttpMethod.Post, "rwvagent.AgentHub/Connect")
         {
             Content = new ByteArrayContent([]),

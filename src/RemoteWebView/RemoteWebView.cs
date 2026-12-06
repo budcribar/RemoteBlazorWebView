@@ -127,7 +127,9 @@ namespace PeakSWC.RemoteWebView
                                 PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
                                 KeepAlivePingDelay = TimeSpan.FromSeconds(30),
                                 KeepAlivePingTimeout = TimeSpan.FromSeconds(120),   // 30 seconds is not enough to pass stress tests
-                                EnableMultipleHttp2Connections = true
+                                EnableMultipleHttp2Connections = true,
+                                // An embedded relay's own certificate, when the app trusts it (TrustedServerCertificates).
+                                SslOptions = { RemoteCertificateValidationCallback = TrustedServerCertificates.Validate },
                             }
                         }
                     });
