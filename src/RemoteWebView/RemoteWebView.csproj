@@ -100,6 +100,7 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2..
     <EmbeddedResource Include="_framework\blazor.modules.json" />
     <EmbeddedResource Include="..\RemoteWebView.Blazor.JS\dist\remote.blazor.desktop.js" Link="_framework/blazor.webview.js" />
     <Compile Include="..\SharedSource\HostAddressHelper.cs" Link="HostAddressHelper.cs" />
+    <Compile Include="..\SharedSource\AppMessageWire.cs" Link="AppMessageWire.cs" />
   </ItemGroup>
 
   <ItemGroup>

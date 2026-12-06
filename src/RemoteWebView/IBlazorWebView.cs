@@ -27,6 +27,12 @@ namespace PeakSWC.RemoteWebView
 
         public uint PingIntervalSeconds { get; set; }
 
+        /// <summary>
+        /// The app messages this app answers (callers reach it through the relay's AppMessageIPC.Send). Null: the app answers
+        /// none, and every app message gets "unknown_command".
+        /// </summary>
+        public AppMessageHandlers? AppMessages => null;
+
         public string Markup { get; set; }
 
         /// <summary>

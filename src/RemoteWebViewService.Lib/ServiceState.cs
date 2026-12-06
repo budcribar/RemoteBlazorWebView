@@ -87,6 +87,8 @@ namespace PeakSWC.RemoteWebView
         public Channel<FileEntry> FileCollection { get; set; } = Channel.CreateUnbounded<FileEntry>();
         internal VoiceRoom? Voice { get; init; }
         public IPC IPC { get; }
+        /// <summary>App messages sent to this session's app and not answered yet (AppMessageService).</summary>
+        public PendingAppMessages AppMessages { get; } = new();
         public BrowserIPCState BrowserIPC { get; init; } = new();
 
         public DateTime StartTime { get; } = DateTime.UtcNow;

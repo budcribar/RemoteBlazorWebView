@@ -197,6 +197,14 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string OwnerKey { get; set; } = string.Empty;
 
+        /// <summary>
+        /// The app messages this app answers: register a handler per name with Handle. Callers (an admin site, a bot, a test)
+        /// reach it through the relay's AppMessageIPC.Send; nobody needs control of the app and Blazor is not involved.
+        /// </summary>
+        [System.ComponentModel.Browsable(false)]
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public AppMessageHandlers AppMessages { get; } = new();
+
         public bool EnableMirrors
         {
             get => _enableMirrors;

@@ -100,6 +100,7 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2..
     <Compile Remove="GlobalSuppressions.cs" />
     <None Include="GlobalSuppressions.cs" />
     <None Remove="Pages\Shared\_LoginPartial.cshtml" />
+    <Compile Include="..\SharedSource\AppMessageWire.cs" Link="AppMessageWire.cs" />
   </ItemGroup>
 
   <ItemGroup>
