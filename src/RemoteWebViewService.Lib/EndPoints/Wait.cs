@@ -26,6 +26,7 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     if (serviceDictionary.TryGetValue(guid.ToString(), out var tcs) && tcs != null && !tcs.Task.IsFaulted && !tcs.Task.IsCanceled)
                     {
                         context.Response.StatusCode = StatusCodes.Status200OK;
+                        context.Response.Headers.CacheControl = "no-store";
                         context.Response.ContentType = "text/plain";
                         await context.Response.WriteAsync("Wait completed", context.RequestAborted).ConfigureAwait(false);
                         return;

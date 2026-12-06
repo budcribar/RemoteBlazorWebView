@@ -160,10 +160,12 @@ namespace PeakSWC.RemoteWebView
                 // serviceState may be null here if the wait above failed; only the current controller triggers teardown.
                 if (serviceState?.EndReason is { } ending)
                     logger.LogDebug("Browser stream {ClientId} for session {Id} stopped: the session is already ending ({Reason}).", request.ClientId, request.Id, ending);
+                else if (serviceState != null && Volatile.Read(ref serviceState.RestartRequested) != 0)
+                    logger.LogDebug("Browser stream {ClientId} for session {Id} stopped: the session is already restarting.", request.ClientId, request.Id);
                 else if (serviceState != null && serviceState.PrimaryClientId == request.ClientId)
                 {
                     logger.LogError(ex, "Exception in ReceiveMessage outer catch for primary connection. Id: {Id}, ClientId: {ClientId}", request.Id, request.ClientId);
-                    await shutdownService.Shutdown(request.Id, SessionEndReason.ControllerFailed, ex, $"controlling browser {request.ClientId}").ConfigureAwait(false);
+                    await shutdownService.Shutdown(request.Id, serviceState, SessionEndReason.ControllerFailed, ex, $"controlling browser {request.ClientId}").ConfigureAwait(false);
                 }
             }
             finally
@@ -232,8 +234,36 @@ namespace PeakSWC.RemoteWebView
                 serviceState.BrowserIPC.ControlChange.Release();
             }
 
+            if (serviceState.Token.IsCancellationRequested || Volatile.Read(ref serviceState.RestartRequested) != 0)
+                return;
+
+            // Only wait when this registration is still active; an already-removed session needs no reload handoff.
+            if (!serviceDictionary.TryGetValue(id, out var active) || !active.Task.IsCompletedSuccessfully || !ReferenceEquals(active.Task.Result, serviceState))
+                return;
+
+            // A browser reload closes its IPC stream just before StartOrRefresh can flag the session for restart.
+            // Keep that handoff short so a real browser disconnect still shuts the app down promptly.
+            var handoff = PrimaryStreamRestartHandoff;
+            if (handoff > TimeSpan.Zero)
+            {
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(serviceState.Token);
+                try
+                {
+                    await Task.WhenAny(
+                        serviceState.RestartRequestedTask,
+                        Task.Delay(handoff, delayCts.Token)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    delayCts.Cancel();
+                }
+            }
+
+            if (serviceState.Token.IsCancellationRequested || Volatile.Read(ref serviceState.RestartRequested) != 0)
+                return;
+
             var ownerNote = string.IsNullOrEmpty(serviceState.OwnerClientId) ? "no owner" : $"owner {serviceState.OwnerClientId} not attached";
-            await shutdownService.Shutdown(id, ex is null ? SessionEndReason.ControllerLeft : SessionEndReason.ControllerFailed, ex,
+            await shutdownService.Shutdown(id, serviceState, ex is null ? SessionEndReason.ControllerLeft : SessionEndReason.ControllerFailed, ex,
                 $"controlling browser {clientId} left; {ownerNote}").ConfigureAwait(false);
         }
 
@@ -497,6 +527,12 @@ namespace PeakSWC.RemoteWebView
         internal static TimeSpan RestartGracePeriod { get; set; } = TimeSpan.FromSeconds(30);
 
         /// <summary>
+        /// How long a primary browser disconnect waits for a concurrent refresh/restart request to flag the session
+        /// before tearing it down.
+        /// </summary>
+        internal static TimeSpan PrimaryStreamRestartHandoff { get; set; } = TimeSpan.FromSeconds(2);
+
+        /// <summary>
         /// Restart the app from a browser (the session bar's Restart button). Allowed for the connection that has control
         /// and for the owner, when attached; ignored from anyone else. The app is sent the same "refreshed" notice a browser
         /// refresh sends, so an app that restarts on Refreshed needs nothing new; browsers are told first, so each page
@@ -524,7 +560,7 @@ namespace PeakSWC.RemoteWebView
                 return new Empty();
             }
 
-            if (Interlocked.Exchange(ref serviceState.RestartRequested, 1) == 1)
+            if (!serviceState.TryRequestRestart())
                 return new Empty(); // already restarting
 
             logger.LogInformation("Restart requested. Id: {Id}, requester: {Requester}", request.Id, requester);
@@ -541,7 +577,7 @@ namespace PeakSWC.RemoteWebView
                     if (!await Endpoints.WaitForClientShutdown(serviceDictionary, request.Id, RestartGracePeriod, TimeSpan.FromMilliseconds(100)).ConfigureAwait(false))
                     {
                         logger.LogWarning("App did not shut down after a restart request; dropping the session. Id: {Id}", request.Id);
-                        await shutdownService.Shutdown(request.Id, SessionEndReason.RestartNotHonoured, detail: $"requested by {requester}").ConfigureAwait(false);
+                        await shutdownService.Shutdown(request.Id, serviceState, SessionEndReason.RestartNotHonoured, detail: $"requested by {requester}").ConfigureAwait(false);
                     }
                 }
                 catch (Exception ex)

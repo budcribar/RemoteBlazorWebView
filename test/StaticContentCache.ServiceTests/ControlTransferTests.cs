@@ -254,6 +254,59 @@ public class ControlTransferTests
     }
 
     [Fact]
+    public async Task Primary_disconnect_waits_for_a_concurrent_restart_instead_of_shutting_down()
+    {
+        var before = BrowserIPCService.PrimaryStreamRestartHandoff;
+        BrowserIPCService.PrimaryStreamRestartHandoff = TimeSpan.FromSeconds(2);
+        try
+        {
+            await using var s = new Session();
+            var host = s.CaptureHost();
+            var primary = s.Join("primary", owner: true);
+            await WaitFor(() => s.State.PrimaryClientId == "primary");
+
+            primary.Leave();
+            await Task.Delay(100);
+            Assert.True(s.IsRegistered);
+
+            Assert.True(s.State.TryRequestRestart());
+            await primary.Stream.WaitAsync(TimeSpan.FromSeconds(1));
+
+            Assert.True(s.IsRegistered);
+            Assert.DoesNotContain("shutdown:", host.Messages);
+        }
+        finally
+        {
+            BrowserIPCService.PrimaryStreamRestartHandoff = before;
+        }
+    }
+
+    [Fact]
+    public async Task Primary_disconnect_shuts_down_when_no_restart_arrives_in_the_handoff_window()
+    {
+        var before = BrowserIPCService.PrimaryStreamRestartHandoff;
+        BrowserIPCService.PrimaryStreamRestartHandoff = TimeSpan.FromMilliseconds(150);
+        try
+        {
+            await using var s = new Session();
+            var host = s.CaptureHost();
+            var primary = s.Join("primary", owner: true);
+            await WaitFor(() => s.State.PrimaryClientId == "primary");
+
+            primary.Leave();
+            await primary.Stream.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.False(s.IsRegistered);
+            Assert.Equal(SessionEndReason.ControllerLeft, s.State.EndReason);
+            await WaitFor(() => host.Messages.Contains("shutdown:"));
+        }
+        finally
+        {
+            BrowserIPCService.PrimaryStreamRestartHandoff = before;
+        }
+    }
+
+    [Fact]
     public async Task The_owner_takes_control_when_it_joins_after_someone_else_claimed_it()
     {
         await using var s = new Session();

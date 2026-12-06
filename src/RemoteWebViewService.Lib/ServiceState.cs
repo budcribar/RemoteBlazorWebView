@@ -54,6 +54,19 @@ namespace PeakSWC.RemoteWebView
         public bool OwnerPageServed { get; set; }
         /// <summary>Set (to 1) by the first accepted restart request, so pressing Restart twice restarts once.</summary>
         public int RestartRequested;
+        private readonly TaskCompletionSource _restartRequestedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once a restart (browser refresh or Restart button) has been requested for this session.</summary>
+        internal Task RestartRequestedTask => _restartRequestedSignal.Task;
+
+        /// <summary>Marks the session as restarting and wakes any primary-disconnect handoff wait. Returns true on the first call.</summary>
+        internal bool TryRequestRestart()
+        {
+            if (Interlocked.Exchange(ref RestartRequested, 1) == 1)
+                return false;
+            _restartRequestedSignal.TrySetResult();
+            return true;
+        }
         public string Id { get; init; } = string.Empty;
         public ConcurrentBag<string> IsMirroredConnection { get; set; } = [];
         public bool EnableMirrors { get; set; } = false;       

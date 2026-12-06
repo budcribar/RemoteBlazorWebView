@@ -92,7 +92,11 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     {
                         // Handle the refresh logic
                         LogPageRequest(context, guid.ToString(), serviceState, "refresh: the app is asked to restart");
-                        await serviceState.IPC.ReceiveMessage(new WebMessageResponse { Response = "refreshed:" }).ConfigureAwait(false);
+                        if (serviceState.TryRequestRestart())
+                        {
+                            serviceState.IPC.BroadcastRestarting();
+                            await serviceState.IPC.ReceiveMessage(new WebMessageResponse { Response = "refreshed:" }).ConfigureAwait(false);
+                        }
 
                         // Wait for the client to shut down, with a timeout of 30 seconds
                         bool clientShutdown = await WaitForClientShutdown(serviceDictionary, guid.ToString(), TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
@@ -100,6 +104,7 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         if (clientShutdown)
                         {
                             // The client has shut down, serve the restart page
+                            context.Response.Headers.CacheControl = "no-store";
                             context.Response.ContentType = "text/html";
                             await context.Response.WriteAsync(RestartPage.Html(guid.ToString(), serviceState?.ProcessName ?? "", serviceState?.HostName ?? "")).ConfigureAwait(false);
                         }
@@ -107,12 +112,13 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         {
                             // The client did not respond within the timeout
                             context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                            context.Response.Headers.CacheControl = "no-store";
                             context.Response.ContentType = "text/html";
 
                             await context.Response.WriteAsync(RestartFailedPage.Html(serviceState.ProcessName, serviceState.Pid, serviceState.HostName)).ConfigureAwait(false);
 
                             // Shutdown since the client did not respond to the restart request
-                            await context.RequestServices.GetRequiredService<ShutdownService>().Shutdown(guid.ToString(), SessionEndReason.RefreshRestartTimedOut).ConfigureAwait(false);
+                            await context.RequestServices.GetRequiredService<ShutdownService>().Shutdown(guid.ToString(), serviceState, SessionEndReason.RefreshRestartTimedOut).ConfigureAwait(false);
                         }
                     }
                 }
