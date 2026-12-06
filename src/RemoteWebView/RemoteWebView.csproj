@@ -28,9 +28,19 @@
     <LangVersion>latest</LangVersion>
     <PackageProjectUrl>https://github.com/budcribar/RemoteBlazorWebView</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>Based on maui 11.0.0.2
+    <PackageReleaseNotes>Based on maui 11.0.0.3
 
 Changes since 11.0.0-rc2
+Embedded relay: one HTTPS port with its own certificate (#151)
+Add RestartRequested reload-handoff guard to .NET relay BrowserIPCService
+Prevent refresh disconnect race in Ping/RemoteWebView and superseded WebView2 startup navigation
+Order Photino web messages and use Notify handoff on primary stream disconnect
+Add 300ms reload grace window before primary-disconnected sends shutdown:
+Set restart_requested in nested_refresh so primary-disconnected does not kill restarting app
+Prevent primary-disconnected shutdown: from killing a restarting app during browser reload
+Fix Rust relay out-of-order SendMessage drop and wait_for_client file stream race
+Fix Rust relay startup race when enable_mirrors is false: buffer messages until ReceiveMessage subscribes
+Set VersionPrefix to 11.0.0.2 and apply 11.0.0.2 PackageReleaseNotes
 Add concurrency cancel-in-progress to CI workflows so repeated runs do not stack up
 Update SECURITY.md for private vulnerability reporting and enable CodeQL v3 on net11
 Revise security support versions and reporting process
@@ -70,21 +80,8 @@ Replay message_history to attaching browsers and long-poll /wait/{id} in Rust re
 Allow BrowserIPC.SendMessage to claim initial primary before ReceiveMessage and fix WPF ServerUri thread capture
 Fix Rust relay base href, file_tx startup wait, and plain-HTTP GrpcBaseUri discovery
 Default Windows tests relay to auto (Rust on codex/rust-server) and fix TestGrpcBaseUriPropertyLate
-Pass SelfContained=true during FilePOC Client restore
-Support running Windows tests workflow against Rust relay
-Fix RunTests.ps1 and test suite compatibility with Rust relay
-Route Rust test runs to the Rust relay
-Add net11 voice and service routes to Rust relay
-Checkpoint Rust relay conversion on net11
-Update solution configuration
-Enable Runtime Async for server and tests
-Pass the registration token through bound shutdown and split two complexity hotspots (#138)
-Relay: pass the agent's Windows architecture to Admin (#143)
-Add narrated .NET 10 / .NET 11 overview video (MP4) (net11) (#142)
-Update demo GIF for .NET 10 / .NET 11 and link narrated overview video (net11) (#140)
-Relay hardening: session-bound streams, restart control hand-back, authority URL checks (#137)
 
-Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2...05544526e8002b3f1856bad3b5c88fd32b1142e0</PackageReleaseNotes>
+Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2...7a9204aa7d05fc92e5e87122ef83ea6afc9c5587</PackageReleaseNotes>
     <PlatformTarget>AnyCPU</PlatformTarget>
   </PropertyGroup>
 
