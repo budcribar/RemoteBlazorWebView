@@ -123,6 +123,55 @@ namespace PeakSWC.RemoteWebView.Agents
         public bool CancelUpdateRpcd(string machineId, string? requestId, string? groupScope, out string error) =>
             SendIfOnline(machineId, groupScope, new HubCommand { CancelUpdateRpcd = new CancelUpdateRpcdCommand { RequestId = requestId?.Trim() ?? string.Empty } }, out error);
 
+        /// <summary>The refusal for a computer that is not a simulated PC: only those can change their recording.</summary>
+        public const string NotSimulatedError = "Not a simulated computer";
+
+        /// <summary>
+        /// Tells a simulated PC to load the recording behind a one-time https link. The agent checks the SHA-256 before it
+        /// changes anything, restarts and reports the recording in its next hello. Never queued for an offline computer.
+        /// </summary>
+        public bool UseRecording(string machineId, string? downloadUrl, string? sha256, string? name, string? groupScope, out string requestId, out string error)
+        {
+            requestId = string.Empty;
+            var url = downloadUrl?.Trim() ?? string.Empty;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || url.Length > 2048)
+            {
+                error = "download_url must be an https link";
+                return false;
+            }
+            var hash = sha256?.Trim().ToLowerInvariant() ?? string.Empty;
+            if (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit))
+            {
+                error = "sha256 must be 64 hex characters";
+                return false;
+            }
+            var recording = name?.Trim() ?? string.Empty;
+            if (recording.Length is 0 or > 100 || recording.Trim('.').Length == 0
+                || !recording.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+            {
+                error = "name must be 1-100 letters, digits, '.', '_' or '-'";
+                return false;
+            }
+            lock (gate)
+            {
+                if (!TryVisibleAgentNoLock(machineId, groupScope, out var entry, out error))
+                    return false;
+                if (!entry.Info.Simulated)
+                {
+                    error = NotSimulatedError;
+                    return false;
+                }
+            }
+            var id = Guid.NewGuid().ToString();
+            var sent = SendIfOnline(machineId, groupScope, new HubCommand
+            {
+                UseRecording = new UseRecordingCommand { RequestId = id, DownloadUrl = url, Sha256 = hash, Name = recording }
+            }, out error);
+            if (sent)
+                requestId = id;
+            return sent;
+        }
+
         private bool SendIfOnline(string machineId, string? groupScope, HubCommand command, out string error)
         {
             lock (gate)

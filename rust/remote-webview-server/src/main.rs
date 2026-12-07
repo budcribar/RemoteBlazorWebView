@@ -1993,6 +1993,66 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             try_send_agent_command(&self.state, &request.machine_id, command).await,
         ))
     }
+    async fn use_recording(
+        &self,
+        request: Request<agent::UseRecordingRequest>,
+    ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let request = request.into_inner();
+        ensure_agent_scope(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await?;
+        let refuse = |error: &str| {
+            Ok(GrpcResponse::new(agent::MetricsCommandResponse {
+                error: error.into(),
+                ..Default::default()
+            }))
+        };
+        let url = request.download_url.trim();
+        if !url.starts_with("https://") || url.len() <= "https://".len() || url.len() > 2048 {
+            return refuse("download_url must be an https link");
+        }
+        let hash = request.sha256.trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return refuse("sha256 must be 64 hex characters");
+        }
+        let name = request.name.trim();
+        if name.is_empty()
+            || name.len() > 100
+            || name.trim_matches('.').is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        {
+            return refuse("name must be 1-100 letters, digits, '.', '_' or '-'");
+        }
+        let simulated = self
+            .state
+            .agents
+            .read()
+            .await
+            .get(&request.machine_id)
+            .map(|record| record.info.simulated);
+        if simulated == Some(false) {
+            return refuse("Not a simulated computer");
+        }
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::UseRecording(
+                agent::UseRecordingCommand {
+                    request_id: Uuid::new_v4().to_string(),
+                    download_url: url.to_owned(),
+                    sha256: hash,
+                    name: name.to_owned(),
+                },
+            )),
+        };
+        Ok(GrpcResponse::new(
+            try_send_agent_command(&self.state, &request.machine_id, command).await,
+        ))
+    }
     async fn watch_alerts(
         &self,
         request: Request<()>,
@@ -2530,6 +2590,8 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
             utc_offset_minutes: hello.utc_offset_minutes,
             power_source: hello.power_source,
             os_architecture: normalize_agent_architecture(&hello.os_architecture),
+            simulated: hello.simulated,
+            simulated_recording: hello.simulated_recording.trim().chars().take(100).collect(),
             ip_address,
             ..Default::default()
         };

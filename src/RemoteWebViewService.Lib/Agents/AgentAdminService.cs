@@ -101,6 +101,16 @@ namespace PeakSWC.RemoteWebView.Agents
             return new MetricsCommandResponse { Sent = sent, Error = sent ? string.Empty : error };
         }
 
+        public override async Task<MetricsCommandResponse> UseRecording(UseRecordingRequest request, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            RequireMutation(access, context);
+            bool sent = registry.UseRecording(request.MachineId, request.DownloadUrl, request.Sha256, request.Name, access.GroupScope, out _, out var error);
+            if (sent)
+                AgentEvents.Info(logger, Category, $"Recording {request.Name} sent to {request.MachineId}");
+            return new MetricsCommandResponse { Sent = sent, Error = sent ? string.Empty : error };
+        }
+
         public override async Task WatchAlerts(Empty request, IServerStreamWriter<AlertUpload> responseStream, ServerCallContext context)
         {
             var access = await RequireAccessAsync(context).ConfigureAwait(false);

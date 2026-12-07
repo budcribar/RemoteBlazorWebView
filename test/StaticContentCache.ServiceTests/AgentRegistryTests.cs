@@ -478,6 +478,17 @@ public class AgentRegistryTests
     }
 
     [Fact]
+    public void Hello_names_the_simulated_recording()
+    {
+        var registry = new AgentRegistry(new ManualTime());
+        var hello = Hello("m-1");
+        hello.Simulated = true;
+        hello.SimulatedRecording = " HP-8CBE-20261206 ";
+        registry.Register(hello, "10.0.0.1", null);
+        Assert.Equal("HP-8CBE-20261206", registry.GetAgent("m-1")!.SimulatedRecording);
+    }
+
+    [Fact]
     public void Conditions_not_met_ends_the_launch()
     {
         Assert.True(AgentRegistry.IsWatchTerminal(LaunchStage.StageConditionsNotMet));
