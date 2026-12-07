@@ -101,7 +101,12 @@ namespace PeakSWC.RemoteWebView
                 state.IPC.ClientResponseStream = responseStream;
                 // Once the app's call has ended its response stream is complete, and a write to it throws; drop it so a shutdown
                 // notice for an app that has already gone is skipped instead of failing.
-                using var dropStream = context.CancellationToken.Register(() => state.IPC.ClientResponseStream = null);
+                // App messages still waiting can't be answered once the stream is gone.
+                using var dropStream = context.CancellationToken.Register(() =>
+                {
+                    state.IPC.ClientResponseStream = null;
+                    state.AppMessages.FailAll(AppMessageErrors.AppDisconnected, "The app's connection ended before it answered.");
+                });
 
                 await responseStream.WriteAsync(new WebMessageResponse { Response = "created:" }, CancellationToken.None).ConfigureAwait(false);
 
@@ -248,6 +253,14 @@ namespace PeakSWC.RemoteWebView
                 {
                     logger.LogWarning("SendMessage to session {Id} refused: missing or wrong {Header}.", request.Id, AppAccess.HeaderName);
                     return new SendMessageResponse { Id = request.Id, Success = false };
+                }
+                if (request.Message.StartsWith(AppMessageWire.ReplyPrefix, StringComparison.Ordinal))
+                {
+                    // An answer to an app message: it goes to whoever asked (AppMessageService), never to the browsers.
+                    var matched = serviceState.AppMessages.TryComplete(request.Message[AppMessageWire.ReplyPrefix.Length..]);
+                    if (!matched)
+                        logger.LogDebug("App message reply from session {Id} dropped: nobody is waiting for it.", request.Id);
+                    return new SendMessageResponse { Id = request.Id, Success = matched };
                 }
                 await serviceState.IPC.SendMessage(request.Message).ConfigureAwait(false);
                 return new SendMessageResponse { Id = request.Id, Success = true };

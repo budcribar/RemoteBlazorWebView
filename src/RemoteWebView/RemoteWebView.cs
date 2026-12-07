@@ -270,6 +270,11 @@ namespace PeakSWC.RemoteWebView
                         {
                             // Informational window location/size notifications from IPC; no action required on the client.
                         }
+                        else if (commandSpan.Equals(AppMessageWire.MessageCommand, StringComparison.Ordinal))
+                        {
+                            // Answered in the background: a slow handler must not hold up the stream (and Blazor's traffic on it).
+                            _ = AnswerAppMessageAsync(blazorWebView, message.Response[(separatorIndex + 1)..]);
+                        }
                         else if (commandSpan.Equals("connected", StringComparison.OrdinalIgnoreCase))
                         {
                             ReadOnlySpan<char> payloadSpan = responseSpan[(separatorIndex + 1)..];
@@ -278,7 +283,8 @@ namespace PeakSWC.RemoteWebView
                         }
                         else
                         {
-                            throw new Exception($"Unknown command received: {commandSpan}");
+                            // A newer relay may send names this app doesn't know: skip them rather than drop the session.
+                            logger.LogWarning("Ignored an unknown message from the relay: {Command}", commandSpan.ToString());
                         }
                     }
                 }
@@ -308,6 +314,39 @@ namespace PeakSWC.RemoteWebView
 
 
         #region Helper Methods
+
+        /// <summary>Runs the app's handler for one app message and sends the reply to the relay. Never throws.</summary>
+        private async Task AnswerAppMessageAsync(IBlazorWebView blazorWebView, string json)
+        {
+            AppMessageEnvelope message;
+            try
+            {
+                message = AppMessageWire.Parse<AppMessageEnvelope>(json);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Ignored an app message that could not be read.");
+                return;
+            }
+
+            try
+            {
+                var token = cts.Token;
+                var reply = blazorWebView.AppMessages is { } handlers
+                    ? await handlers.DispatchAsync(message, token).ConfigureAwait(false)
+                    : AppMessageHandlers.Failed(new AppReplyEnvelope { CorrelationId = message.CorrelationId }, AppMessageErrors.UnknownCommand, "This app answers no app messages.");
+                if (client is { } c)
+                    await c.SendMessageAsync(new SendMessageRequest { Id = blazorWebView.Id.ToString(), Message = AppMessageWire.ReplyPrefix + AppMessageWire.Format(reply) }, cancellationToken: token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || (ex is RpcException rpc && rpc.StatusCode == StatusCode.Cancelled))
+            {
+                // The connection ended; the relay tells the caller.
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Could not answer app message {Name}.", message.Name);
+            }
+        }
 
         /// <summary>
         /// Handles the "connected" command by setting cookies and firing connected event.

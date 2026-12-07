@@ -200,6 +200,44 @@ service WebViewIPC {
     rpc Ping(stream PingMessageRequest) returns (stream PingMessageResponse);
 }
 
+// App messages: a caller (an admin site, a bot, a test) asks a connected app to do something and gets one reply. The relay
+// passes the request down the app's CreateWebView stream as "appMessage:" + AppMessageEnvelope (protobuf JSON), and the app
+// answers with WebViewIPC.SendMessage "appReply:" + AppReplyEnvelope, which the relay keeps for itself. See AppMessageService.
+service AppMessageIPC {
+    rpc Send(AppMessageRequest) returns (AppMessageReply);
+}
+
+message AppMessageRequest {
+    string id = 1;          // the app's session id
+    string name = 2;        // what to do, with its version: "checks.run@1"
+    string payload = 3;     // JSON for the handler (may be empty)
+    uint32 timeout_ms = 4;  // 0 = the relay's default
+}
+
+message AppMessageReply {
+    bool ok = 1;
+    string payload = 2;     // the handler's JSON result when ok
+    string error = 3;       // a code from AppMessageErrors when not ok
+    string message = 4;     // words for a person, when not ok
+}
+
+// On the app's stream (relay to app). correlation_id pairs it with the reply; caller is who asked, as the relay saw them.
+message AppMessageEnvelope {
+    string correlation_id = 1;
+    string name = 2;
+    string caller = 3;
+    string payload = 4;
+}
+
+// From the app to the relay (WebViewIPC.SendMessage).
+message AppReplyEnvelope {
+    string correlation_id = 1;
+    bool ok = 2;
+    string payload = 3;
+    string error = 4;
+    string message = 5;
+}
+
 service BrowserIPC {
     rpc ReceiveMessage(ReceiveMessageRequest) returns (stream StringRequest);
     rpc SendMessage(SendSequenceMessageRequest) returns (SendMessageResponse);

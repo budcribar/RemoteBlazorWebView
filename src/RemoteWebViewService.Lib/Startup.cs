@@ -344,6 +344,8 @@ namespace PeakSWC.RemoteWebView
                 }
                 endpoints.MapGrpcService<RemoteWebViewService>().AllowAnonymous();
                 endpoints.MapGrpcService<BrowserIPCService>().EnableGrpcWeb().AllowAnonymous().RequireCors("CorsPolicy");
+                // Callers are checked in AppMessageService (session group sign-in or the agent tenant policy), like the browser calls.
+                endpoints.MapGrpcService<AppMessageService>().EnableGrpcWeb().AllowAnonymous().RequireCors("CorsPolicy");
                 // Same gate as ClientIPCService: embedded hosts with MaxClients > 1 can exercise AgentHub and AgentAdmin.
                 // The offline sweeper stays out of embedded hosts so unit tests do not run a background timer.
                 if (adminServices)

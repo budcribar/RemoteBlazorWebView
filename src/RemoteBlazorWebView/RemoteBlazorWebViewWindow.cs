@@ -41,6 +41,12 @@ namespace PeakSWC.RemoteWebView
         /// </summary>
         public string OwnerKey { get; set; } = string.Empty;
 
+        /// <summary>
+        /// The app messages this app answers: register a handler per name with Handle. Callers (an admin site, a bot, a test)
+        /// reach it through the relay's AppMessageIPC.Send; nobody needs control of the app and Blazor is not involved.
+        /// </summary>
+        public AppMessageHandlers AppMessages { get; } = new();
+
         public bool EnableMirrors { get; set; } = false;
 
         private Guid id = Guid.Empty;
