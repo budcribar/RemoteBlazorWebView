@@ -43,9 +43,11 @@ use webview::{
     ConnectionResponse, CreateWebViewRequest, FileChangedNotification, FileChunk, FileData,
     FileMetadata, IdArrayResponse, IdMessageRequest, LoggedEventResponse, PingMessageRequest,
     PingMessageResponse, ReceiveMessageRequest, RestartRequest, SendMessageRequest,
-    SendMessageResponse, SendSequenceMessageRequest, ServerFileReadRequest, ServerResponse,
+    AppMessageReply, AppMessageRequest, SendMessageResponse, SendSequenceMessageRequest,
+    ServerFileReadRequest, ServerResponse,
     SetPrimaryRequest, StringRequest, TaskResponse, UserMessageRequest, UserRequest, UserResponse,
     WatchFileRequest, WatchFileResponse, WebMessageResponse,
+    app_message_ipc_server::{AppMessageIpc, AppMessageIpcServer},
     browser_ipc_server::{BrowserIpc, BrowserIpcServer},
     client_file_read_response::Response as FileClientResponse,
     client_ipc_server::{ClientIpc, ClientIpcServer},
@@ -125,6 +127,8 @@ struct Session {
     total_files_read: std::sync::atomic::AtomicI32,
     total_bytes_read: std::sync::atomic::AtomicI64,
     ping_active: std::sync::atomic::AtomicBool,
+    /// App messages waiting for the app's "appReply:", by correlation id (AppMessageIPC.Send).
+    app_replies: Mutex<HashMap<String, oneshot::Sender<AppReplyEnvelope>>>,
 }
 
 struct VoicePeer {
@@ -3284,6 +3288,7 @@ impl WebViewIpc for WebViewService {
             total_files_read: std::sync::atomic::AtomicI32::new(0),
             total_bytes_read: std::sync::atomic::AtomicI64::new(0),
             ping_active: std::sync::atomic::AtomicBool::new(false),
+            app_replies: Mutex::new(HashMap::new()),
         });
         {
             let mut sessions = self.state.sessions.write().await;
@@ -3396,6 +3401,14 @@ impl WebViewIpc for WebViewService {
         };
         if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
             return Err(Status::permission_denied("Not this session's app"));
+        }
+        // The app's answer to an app message is for the relay (AppMessageIPC.Send), never for the session's browsers.
+        if let Some(reply) = request.message.strip_prefix(APP_REPLY_PREFIX) {
+            deliver_app_reply(&session, reply).await;
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
         }
         let message = StringRequest {
             id: request.id.clone(),
@@ -4276,6 +4289,178 @@ async fn process_client_response(session: &Session, response: ClientFileReadResp
     }
 }
 
+// ---- App messages (AppMessageIPC) ----
+// A caller (the admin site, a bot, a test) asks a connected app to do something and gets one reply. The request goes down the app's
+// CreateWebView stream as "appMessage:" + AppMessageEnvelope (protobuf JSON); the app answers with WebViewIPC.SendMessage
+// "appReply:" + AppReplyEnvelope, which the relay keeps for itself. Nobody needs control of the session. Mirrors the C# relay's
+// AppMessageService and AppMessageWire.
+
+const APP_MESSAGE_PREFIX: &str = "appMessage:";
+const APP_REPLY_PREFIX: &str = "appReply:";
+const APP_MESSAGE_MAX_PAYLOAD: usize = 1024 * 1024;
+const APP_MESSAGE_MAX_NAME: usize = 128;
+const APP_MESSAGE_MAX_PENDING: usize = 64;
+const APP_MESSAGE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const APP_MESSAGE_MAX_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The envelope the app reads after "appMessage:" (protobuf JSON names, as Google.Protobuf's JsonFormatter writes them).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppMessageEnvelope<'a> {
+    correlation_id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    caller: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    payload: &'a str,
+}
+
+/// The app's answer after "appReply:". JsonFormatter leaves out default values, so every field may be missing.
+#[derive(serde::Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+struct AppReplyEnvelope {
+    #[serde(rename = "correlationId", alias = "correlation_id")]
+    correlation_id: String,
+    ok: bool,
+    payload: String,
+    error: String,
+    message: String,
+}
+
+fn app_message_name_is_valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= APP_MESSAGE_MAX_NAME && name.chars().all(|c| c > ' ' && c <= '~')
+}
+
+fn app_message_failed(error: &str, message: &str) -> AppMessageReply {
+    AppMessageReply {
+        ok: false,
+        payload: String::new(),
+        error: error.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn app_message_timeout(timeout_ms: u32) -> Duration {
+    if timeout_ms == 0 {
+        APP_MESSAGE_DEFAULT_TIMEOUT
+    } else {
+        Duration::from_millis(u64::from(timeout_ms)).min(APP_MESSAGE_MAX_TIMEOUT)
+    }
+}
+
+/// Hands the app's reply to the caller waiting on its correlation id. Replies nobody waits for (late, or unreadable) are dropped.
+async fn deliver_app_reply(session: &Session, json: &str) {
+    let Ok(reply) = serde_json::from_str::<AppReplyEnvelope>(json) else {
+        warn!(session_id = %session.id, "app reply could not be read");
+        return;
+    };
+    if let Some(waiter) = session.app_replies.lock().await.remove(&reply.correlation_id) {
+        let _ = waiter.send(reply);
+    }
+}
+
+/// Who is asking, as the app will be told, or None when they may not use the session. Without authorization every call gets
+/// through (as the browser calls do). Otherwise: a relay ticket for the session's group (the rule for its pages), or a caller the
+/// relay authority scopes to that group, or an unscoped caller it lets run unattended sessions (service, admin key).
+async fn app_message_caller(state: &AppState, metadata: &tonic::metadata::MetadataMap, session: &Session) -> Option<String> {
+    if !state.authorization_enabled {
+        return Some(String::new());
+    }
+    if let (Some(ticket), Some(secret)) = (remote_ticket_from_metadata(metadata), state.ticket_secret.as_deref()) {
+        if let Some(payload) = read_remote_ticket(&ticket, secret) {
+            if payload.groups.iter().any(|group| group == &session.group) {
+                return Some(payload.name.trim().to_owned());
+            }
+        }
+    }
+    let access = authorize_agent_admin(state, metadata, false).await.ok()?;
+    let allowed = match access.group_scope.as_deref() {
+        Some(group) => group.eq_ignore_ascii_case(&session.group),
+        None => access.admin_key_valid,
+    };
+    allowed.then(|| access.user_name.unwrap_or_else(|| "service".to_owned()))
+}
+
+struct AppMessageService {
+    state: AppState,
+}
+
+#[tonic::async_trait]
+impl AppMessageIpc for AppMessageService {
+    async fn send(&self, request: Request<AppMessageRequest>) -> Result<GrpcResponse<AppMessageReply>, Status> {
+        let metadata = request.metadata().clone();
+        let request = request.into_inner();
+        if request.id.trim().is_empty() || !app_message_name_is_valid(&request.name) {
+            return Ok(GrpcResponse::new(app_message_failed("invalid_argument", "A session id and a message name are required.")));
+        }
+        if request.payload.len() > APP_MESSAGE_MAX_PAYLOAD {
+            return Ok(GrpcResponse::new(app_message_failed(
+                "too_large",
+                &format!("The payload is over {APP_MESSAGE_MAX_PAYLOAD} characters."),
+            )));
+        }
+        let session = self.state.sessions.read().await.get(&request.id).cloned();
+        let Some(session) = session else {
+            return Ok(GrpcResponse::new(app_message_failed("not_found", "No session has that id.")));
+        };
+        let Some(caller) = app_message_caller(&self.state, &metadata, &session).await else {
+            warn!(session_id = %request.id, name = %request.name, "app message refused: the caller may not use this session");
+            return Ok(GrpcResponse::new(app_message_failed("not_allowed", "You may not use this session.")));
+        };
+        if *session.closed_tx.borrow() {
+            return Ok(GrpcResponse::new(app_message_failed("app_disconnected", "The app is not connected.")));
+        }
+
+        let correlation_id = Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut waiting = session.app_replies.lock().await;
+            if waiting.len() >= APP_MESSAGE_MAX_PENDING {
+                return Ok(GrpcResponse::new(app_message_failed(
+                    "too_many_requests",
+                    &format!("{APP_MESSAGE_MAX_PENDING} messages are already waiting on this app."),
+                )));
+            }
+            waiting.insert(correlation_id.clone(), tx);
+        }
+
+        let envelope = AppMessageEnvelope {
+            correlation_id: &correlation_id,
+            name: &request.name,
+            caller: &caller,
+            payload: &request.payload,
+        };
+        let line = format!("{APP_MESSAGE_PREFIX}{}", serde_json::to_string(&envelope).unwrap_or_default());
+        let timeout = app_message_timeout(request.timeout_ms);
+        let sent = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: line,
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
+        let reply = if sent.is_err() {
+            app_message_failed("app_disconnected", "The app's connection ended before it answered.")
+        } else {
+            let mut closed = session.closed_tx.subscribe();
+            tokio::select! {
+                answer = tokio::time::timeout(timeout, rx) => match answer {
+                    Ok(Ok(reply)) => AppMessageReply { ok: reply.ok, payload: reply.payload, error: reply.error, message: reply.message },
+                    Ok(Err(_)) => app_message_failed("app_disconnected", "The app's connection ended before it answered."),
+                    Err(_) => {
+                        info!(session_id = %request.id, name = %request.name, "app message timed out");
+                        app_message_failed("timeout", &format!("The app did not answer within {} s.", timeout.as_secs_f64()))
+                    }
+                },
+                _ = closed.wait_for(|closed| *closed) => app_message_failed("app_disconnected", "The app's connection ended before it answered."),
+            }
+        };
+        session.app_replies.lock().await.remove(&correlation_id);
+        Ok(GrpcResponse::new(reply))
+    }
+}
+
 struct ClientService {
     state: AppState,
 }
@@ -5050,6 +5235,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state: state.clone(),
         }))
         .add_service(FileWatcherIpcServer::new(FileWatcherService {
+            state: state.clone(),
+        }))
+        .add_service(AppMessageIpcServer::new(AppMessageService {
             state: state.clone(),
         }))
         .add_service(agent::agent_hub_server::AgentHubServer::new(
@@ -6686,6 +6874,42 @@ fn text_response(status: StatusCode, text: &str) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_message_names_are_printable_ascii_up_to_128() {
+        assert!(app_message_name_is_valid("checks.run@1"));
+        assert!(!app_message_name_is_valid(""));
+        assert!(!app_message_name_is_valid("checks run"));
+        assert!(!app_message_name_is_valid("chécks"));
+        assert!(app_message_name_is_valid(&"a".repeat(128)));
+        assert!(!app_message_name_is_valid(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn app_message_timeout_defaults_to_30_s_and_caps_at_5_min() {
+        assert_eq!(app_message_timeout(0), Duration::from_secs(30));
+        assert_eq!(app_message_timeout(1500), Duration::from_millis(1500));
+        assert_eq!(app_message_timeout(u32::MAX), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn app_message_envelope_uses_protobuf_json_names_and_leaves_out_empty_fields() {
+        let envelope = AppMessageEnvelope { correlation_id: "c1", name: "checks.run@1", caller: "", payload: "{\"a\":1}" };
+        assert_eq!(
+            serde_json::to_string(&envelope).unwrap(),
+            r#"{"correlationId":"c1","name":"checks.run@1","payload":"{\"a\":1}"}"#
+        );
+    }
+
+    #[test]
+    fn app_reply_reads_protobuf_json_with_defaults_left_out() {
+        let ok: AppReplyEnvelope = serde_json::from_str(r#"{"correlationId":"c1","ok":true,"payload":"{}"}"#).unwrap();
+        assert_eq!(ok, AppReplyEnvelope { correlation_id: "c1".into(), ok: true, payload: "{}".into(), ..Default::default() });
+        let failed: AppReplyEnvelope = serde_json::from_str(r#"{"correlation_id":"c2","error":"unknown_command","message":"no"}"#).unwrap();
+        assert!(!failed.ok);
+        assert_eq!(failed.correlation_id, "c2");
+        assert_eq!(failed.error, "unknown_command");
+    }
 
     #[test]
     fn filter_cookies_strips_sensitive_entries_from_json_and_header() {
