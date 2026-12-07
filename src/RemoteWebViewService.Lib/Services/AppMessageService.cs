@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using PeakSWC.RemoteWebView.Agents;
 using System;
 using System.Collections.Concurrent;
+using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -61,9 +62,9 @@ namespace PeakSWC.RemoteWebView.Services
                 var reply = await pending.Task.WaitAsync(timeout, linked.Token).ConfigureAwait(false);
                 return new AppMessageReply { Ok = reply.Ok, Payload = reply.Payload, Error = reply.Error, Message = reply.Message };
             }
-            catch (TimeoutException)
+            catch (TimeoutException ex)
             {
-                logger.LogInformation("App message {Name} to session {Id} timed out after {Timeout}.", request.Name, request.Id, timeout);
+                logger.LogInformation(ex, "App message {Name} to session {Id} timed out after {Timeout}.", request.Name, request.Id, timeout);
                 return Fail(AppMessageErrors.Timeout, $"The app did not answer within {timeout.TotalSeconds:0.#} s.");
             }
             catch (OperationCanceledException) when (!context.CancellationToken.IsCancellationRequested)
@@ -91,7 +92,7 @@ namespace PeakSWC.RemoteWebView.Services
         {
             var http = CallContexts.Http(context);
             var user = http?.User;
-            var name = user?.Identity?.IsAuthenticated == true ? (user.FindFirst("name")?.Value ?? user.Identity.Name ?? string.Empty) : string.Empty;
+            var name = AuthenticatedName(user);
 
             if (authorization?.Enabled != true)
                 return name;
@@ -102,14 +103,25 @@ namespace PeakSWC.RemoteWebView.Services
             if (tenantPolicy is not null && agentOptions is not null)
             {
                 var decision = await tenantPolicy.CheckAdminAccessAsync(http, AgentAdminService.GetAdminKey(context), agentOptions, context.CancellationToken).ConfigureAwait(false);
-                var allowed = decision.Allowed && (decision.GroupScope is null
-                    ? decision.UnattendedAuthorized || decision.CallerRole is "service" or "admin"
-                    : string.Equals(decision.GroupScope, state.Group, StringComparison.Ordinal));
-                if (allowed)
-                    return name.Length > 0 ? name : decision.CallerRole ?? "service";
+                if (MayUseSession(decision, state.Group))
+                    return CallerLabel(name, decision);
             }
             return null;
         }
+
+        private static string AuthenticatedName(ClaimsPrincipal? user) =>
+            user?.Identity?.IsAuthenticated == true
+                ? user.FindFirst("name")?.Value ?? user.Identity.Name ?? string.Empty
+                : string.Empty;
+
+        /// <summary>An unscoped service or admin-key caller, or a caller the tenant policy scopes to this session's group.</summary>
+        private static bool MayUseSession(AgentAdminAccessDecision decision, string group) =>
+            decision.Allowed && (decision.GroupScope is null
+                ? decision.UnattendedAuthorized || decision.CallerRole is "service" or "admin"
+                : string.Equals(decision.GroupScope, group, StringComparison.Ordinal));
+
+        private static string CallerLabel(string name, AgentAdminAccessDecision decision) =>
+            name.Length > 0 ? name : decision.CallerRole ?? "service";
 
         private static AppMessageReply Fail(string error, string message) => new() { Ok = false, Error = error, Message = message };
     }
