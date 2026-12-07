@@ -58,7 +58,9 @@ message AgentHello {
   PowerSource power_source = 15;             // on AC or on battery now; POWER_UNKNOWN on older agents
   string os_architecture = 16;               // Windows architecture: "x64" or "arm64" (not the agent process); empty on older agents
   bool simulated = 17;                       // a simulated PC (RPCD's Simulator, docs/simulation.md): no real hardware behind it
-  string simulated_recording = 18;           // a simulated PC: the name of the recording it plays ("HP-8CBE-20261206-1408"); empty otherwise
+  // 18 is the RPCD agent's own AgentLastUpdate last_update (its copy of this file); keep it free here.
+  reserved 18;
+  string simulated_recording = 19;           // a simulated PC: the name of the recording it plays ("HP-8CBE-20261206-1408"); empty otherwise
 }
 
 message Heartbeat {
@@ -540,7 +542,9 @@ message AgentInfo {
   string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
   bool simulated = 21;                       // from AgentHello: a simulated PC (RPCD's Simulator)
   string activity_summary = 22;              // from Heartbeat; short human-readable current activity, empty when idle
-  string simulated_recording = 24;           // from AgentHello: the recording a simulated PC plays; empty otherwise
+  // 24 is AgentLastUpdate last_update in the RPCD agent's copy of this file; keep it free here.
+  reserved 24;
+  string simulated_recording = 25;           // from AgentHello: the recording a simulated PC plays; empty otherwise
   string activity_kind = 23;                 // from Heartbeat; machine-readable kind ("check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics", or "")
 }
 
