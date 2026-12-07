@@ -1,4 +1,4 @@
-# Manually dispatched package release. Packs the seven PeakSWC packages and
+# Manually dispatched package release. Packs the eight PeakSWC packages and
 # uploads them. The tutorial repository is not checked out and is not packed.
 #
 # With dry_run off, the NuGet push job runs after the Windows tests and the pack
@@ -216,7 +216,7 @@ jobs:
         run: |
           echo "::warning::Windows tests for $TARGET_LINE are not invoked here. Dispatch that line's Windows tests workflow and wait for green before treating this pack as a release. See doc/ReleaseProcess.md."
 
-      - name: Pack the seven packages
+      - name: Pack the eight packages
         shell: pwsh
         working-directory: line
         run: |
@@ -232,7 +232,8 @@ jobs:
             'src/RemoteBlazorWebView.RemoteComponents/RemoteBlazorWebView.RemoteComponents.csproj',
             'src/RemoteBlazorWebView.WinForms/RemoteBlazorWebView.WindowsForms.csproj',
             'src/RemoteBlazorWebView.Wpf/RemoteBlazorWebView.Wpf.csproj',
-            'src/RemoteBlazorWebView/RemoteBlazorWebView.csproj'
+            'src/RemoteBlazorWebView/RemoteBlazorWebView.csproj',
+            'src/RemoteWebView.AppMessages.Generators/RemoteWebView.AppMessages.Generators.csproj'
           )
           $failed = $false
           foreach ($project in $projects) {
@@ -249,8 +250,8 @@ jobs:
           }
           if ($failed) { exit 1 }
           $packages = Get-ChildItem "$env:GITHUB_WORKSPACE/packages/*.nupkg"
-          if ($packages.Count -ne 7) {
-            Write-Error "Expected 7 nupkg files and found $($packages.Count)."
+          if ($packages.Count -ne 8) {
+            Write-Error "Expected 8 nupkg files and found $($packages.Count)."
             exit 1
           }
           $sums = foreach ($package in $packages) {
@@ -299,7 +300,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $packages = Get-ChildItem -Path packages -Filter *.nupkg -Recurse
-          if ($packages.Count -ne 7) { throw "Expected 7 packages and found $($packages.Count)." }
+          if ($packages.Count -ne 8) { throw "Expected 8 packages and found $($packages.Count)." }
           foreach ($package in $packages) {
             dotnet nuget push $package.FullName `
               --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" `

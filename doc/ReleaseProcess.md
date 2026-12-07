@@ -1,10 +1,10 @@
 # Release process
 
-This describes how a maintainer publishes the seven PeakSWC packages. The tutorial repository is not a NuGet package. It is updated on GitHub after the packages exist.
+This describes how a maintainer publishes the eight PeakSWC packages. The tutorial repository is not a NuGet package. It is updated on GitHub after the packages exist.
 
 The workflow that packs the packages is [release-packages.yml](../.github/workflows/release-packages.yml). With `dry_run` off, its NuGet push job runs after the Windows tests and the pack job succeed, and then waits for approval in the `nuget-org` environment.
 
-## The seven packages
+## The eight packages
 
 Packed in this order, because `RemoteWebViewService` project-references `RemoteWebViewService.Lib`, and WinForms, WPF (which also project-references `RemoteBlazorWebView.RemoteComponents`), and the Photino host project-reference `RemoteWebView`:
 
@@ -15,6 +15,7 @@ Packed in this order, because `RemoteWebViewService` project-references `RemoteW
 5. `PeakSWC.RemoteBlazorWebView.WindowsForms`
 6. `PeakSWC.RemoteBlazorWebView.Wpf`
 7. `PeakSWC.RemoteBlazorWebView`
+8. `PeakSWC.RemoteWebView.AppMessages` (analyzer only: the typed app message source generator, no runtime dll, no project references)
 
 `RemoteBlazorWebView` is built before anyone builds the tutorial. The tutorial itself is never packed. The pack job checks it out only because the three UI packages include its `README.md` through a path next to this repo. That checkout is not modified and is not pushed.
 

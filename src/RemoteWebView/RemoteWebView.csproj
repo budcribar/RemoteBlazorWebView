@@ -121,6 +121,7 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2..
   <ItemGroup>
     <InternalsVisibleTo Include="StaticContentCache.Tests" />
     <InternalsVisibleTo Include="RemoteWebView.Lifecycle.Tests" />
+    <InternalsVisibleTo Include="RemoteWebView.AppMessages.Tests" />
   </ItemGroup>
 
   <!-- The [RemoteBlazor] source generator ships in this package (so the Wpf and WindowsForms packages get it transitively), with a

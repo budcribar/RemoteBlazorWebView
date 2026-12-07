@@ -8,8 +8,9 @@
 # separate runners, each of which builds the same tree in the same layout
 # (.github/actions/windows-test-setup, then windows-test-publish):
 #
-# - unit: the bundle's npm tests, the native toolchain helper tests, the seven
-#   module-serving / source generator / remote component / lifecycle / ticket
+# - unit: the bundle's npm tests, the native toolchain helper tests, the eight
+#   module-serving / source generator / remote component / lifecycle / ticket /
+#   app message
 #   suites, and FileSyncServer headless (published Client.exe +
 #   RemoteWebViewService publishNoAuth, and the production JS size check).
 # - desktop (matrix): the FileSyncServer desktop and tutorial classes, split
@@ -140,7 +141,8 @@ jobs:
             'RemoteBlazorWebView.RemoteComponents.Tests',
             'StaticContentCache.EndToEnd.Tests',
             'RemoteWebView.Lifecycle.Tests',
-            'RemoteWebView.RemoteTicket.Tests'
+            'RemoteWebView.RemoteTicket.Tests',
+            'RemoteWebView.AppMessages.Tests'
           )
           foreach ($suite in $suites) {
             dotnet test "test/$suite/$suite.csproj" @props `
