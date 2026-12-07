@@ -273,6 +273,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.PowerSource = hello.PowerSource;
                 info.OsArchitecture = NormalizeArchitecture(hello.OsArchitecture);
                 info.Simulated = hello.Simulated;
+                info.SimulatedRecording = Cut(hello.SimulatedRecording.Trim(), 100);
 
                 if (latestRelease != null)
                     entry.Commands.Writer.TryWrite(new HubCommand { ReleaseAvailable = latestRelease.Clone() });

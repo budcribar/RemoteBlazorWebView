@@ -58,6 +58,9 @@ message AgentHello {
   PowerSource power_source = 15;             // on AC or on battery now; POWER_UNKNOWN on older agents
   string os_architecture = 16;               // Windows architecture: "x64" or "arm64" (not the agent process); empty on older agents
   bool simulated = 17;                       // a simulated PC (RPCD's Simulator, docs/simulation.md): no real hardware behind it
+  // 18 is the RPCD agent's own AgentLastUpdate last_update (its copy of this file); keep it free here.
+  reserved 18;
+  string simulated_recording = 19;           // a simulated PC: the name of the recording it plays ("HP-8CBE-20261206-1408"); empty otherwise
 }
 
 message Heartbeat {
@@ -130,6 +133,7 @@ message HubCommand {
     UninstallRpcdCommand uninstall_rpcd = 14;             // uninstall selected RPCD components; approved must be true
     UninstallRpcdStatusCommand uninstall_rpcd_status = 15; // poll the latest uninstall, or the one named by request_id
     CancelUninstallRpcdCommand cancel_uninstall_rpcd = 16; // stop an uninstall that is still waiting for the PC to be free
+    UseRecordingCommand use_recording = 17;          // a simulated PC: download this recording and play it from now on
   }
 }
 
@@ -182,6 +186,16 @@ message MetricsAckCommand {
 
 message CollectMetricsCommand {
   string request_id = 1;
+}
+
+// A simulated PC (AgentHello.simulated) plays a recording of a real PC. This one replaces it: the agent downloads the zip from
+// download_url (https, short-lived, from Admin), checks it against sha256 before it changes anything, unpacks it into the simulated
+// PC's own folder, and restarts on it; its next AgentHello reports simulated_recording = name. Real PCs ignore it.
+message UseRecordingCommand {
+  string request_id = 1;
+  string download_url = 2;   // https; GET returns the recording zip (calls.json and machine.json at the top level), at most 25 MB
+  string sha256 = 3;         // lowercase hex SHA-256 of the zip
+  string name = 4;           // the recording's folder name: letters, digits, '.', '_' and '-' only
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -398,6 +412,8 @@ service AgentAdmin {
   // Sends the setting to the agent when it is online; Admin sends it again when the agent reports an older revision.
   rpc SetMetricsSchedule(MetricsScheduleRequest) returns (MetricsCommandResponse);
   rpc CollectMetrics(CollectMetricsRequest) returns (MetricsCommandResponse);
+  // A simulated computer plays another recording (UseRecordingCommand). sent=false when it is offline or isn't simulated.
+  rpc UseRecording(UseRecordingRequest) returns (MetricsCommandResponse);
   // Alerts as agents upload them, for the computers the caller may see. As with metrics, nothing is kept on the relay: an alert
   // stays in the agent's outbox until AckAlerts.
   rpc WatchAlerts(google.protobuf.Empty) returns (stream AlertUpload);
@@ -450,6 +466,14 @@ message MetricsScheduleRequest {
 
 message CollectMetricsRequest {
   string machine_id = 1;
+}
+
+// Sends UseRecordingCommand to one simulated computer. Never queued: refused when the computer is offline or isn't simulated.
+message UseRecordingRequest {
+  string machine_id = 1;
+  string download_url = 2;
+  string sha256 = 3;
+  string name = 4;
 }
 
 // The answer to a command sent to one agent (metrics and alerts both use it).
@@ -518,6 +542,9 @@ message AgentInfo {
   string os_architecture = 20;               // from AgentHello; empty when the agent did not report it
   bool simulated = 21;                       // from AgentHello: a simulated PC (RPCD's Simulator)
   string activity_summary = 22;              // from Heartbeat; short human-readable current activity, empty when idle
+  // 24 is AgentLastUpdate last_update in the RPCD agent's copy of this file; keep it free here.
+  reserved 24;
+  string simulated_recording = 25;           // from AgentHello: the recording a simulated PC plays; empty otherwise
   string activity_kind = 23;                 // from Heartbeat; machine-readable kind ("check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics", or "")
 }
 

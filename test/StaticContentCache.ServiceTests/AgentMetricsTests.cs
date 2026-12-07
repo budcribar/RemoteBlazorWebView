@@ -99,6 +99,39 @@ public class AgentMetricsTests
     }
 
     [Fact]
+    public void UseRecording_GoesOnlyToAnOnlineSimulatedPcInScope_WithACheckedLinkHashAndName()
+    {
+        var registry = new AgentRegistry();
+        var real = registry.Register(Hello("real"), "10.0.0.1", null, group: "shop-a");
+        var simHello = Hello("sim");
+        simHello.Simulated = true;
+        var sim = registry.Register(simHello, "10.0.0.2", null, group: "shop-a");
+        var hash = new string('A', 64);
+
+        Assert.False(registry.UseRecording("real", "https://admin.example/r/1", hash, "HP-8CBE", "shop-a", out _, out var error));
+        Assert.Equal(AgentRegistry.NotSimulatedError, error);
+        Assert.False(real.Commands.TryRead(out _));
+        Assert.False(registry.UseRecording("sim", "https://admin.example/r/1", hash, "HP-8CBE", "shop-b", out _, out error));
+        Assert.Equal(AgentRegistry.UnknownAgentError, error);
+        Assert.False(registry.UseRecording("sim", "http://admin.example/r/1", hash, "HP-8CBE", null, out _, out _));
+        Assert.False(registry.UseRecording("sim", "https://admin.example/r/1", "abc", "HP-8CBE", null, out _, out _));
+        Assert.False(registry.UseRecording("sim", "https://admin.example/r/1", hash, "../etc", null, out _, out _));
+        Assert.False(registry.UseRecording("sim", "https://admin.example/r/1", hash, "..", null, out _, out _));
+        Assert.False(sim.Commands.TryRead(out _));
+
+        Assert.True(registry.UseRecording("sim", " https://admin.example/r/1 ", hash, "HP-8CBE-20261206", "shop-a", out var requestId, out _));
+        Assert.True(sim.Commands.TryRead(out var command));
+        Assert.Equal(requestId, command.UseRecording.RequestId);
+        Assert.Equal("https://admin.example/r/1", command.UseRecording.DownloadUrl);
+        Assert.Equal(new string('a', 64), command.UseRecording.Sha256);
+        Assert.Equal("HP-8CBE-20261206", command.UseRecording.Name);
+
+        registry.Disconnect(sim);
+        Assert.False(registry.UseRecording("sim", "https://admin.example/r/1", hash, "HP-8CBE", null, out _, out error));
+        Assert.Equal(AgentRegistry.OfflineError, error);
+    }
+
+    [Fact]
     public void CancelUpdate_GoesToTheOnlineAgentInScope_AndACancelledUpdateIsTerminal()
     {
         var registry = new AgentRegistry();
