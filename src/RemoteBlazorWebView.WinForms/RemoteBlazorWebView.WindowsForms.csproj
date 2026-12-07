@@ -27,9 +27,16 @@
     <Platforms>x64;AnyCPU</Platforms>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <PackageProjectUrl>https://github.com/budcribar/RemoteBlazorWebView</PackageProjectUrl>
-    <PackageReleaseNotes>Based on maui 11.0.0.3
+    <PackageReleaseNotes>Based on maui 11.0.0.4
 
-Changes since 11.0.0-rc2
+Changes (no tag yet)
+Upgrade github/codeql-action to v4 in CodeQL workflow
+Build RemoteWebView.AppMessages.Tests in the Windows test setup (#157)
+Add typed app message contracts (PeakSWC.RemoteWebView.AppMessages generator) (#156)
+Add app messages: callers reach a connected app through the relay (#155)
+Fix Sonar S6966 and S3776 (net11) (#153)
+Release packages: use the committed VersionPrefix when the SDK is GA (#154)
+Set VersionPrefix to 11.0.0.3 and apply 11.0.0.3 PackageReleaseNotes (#152)
 Embedded relay: one HTTPS port with its own certificate (#151)
 Add RestartRequested reload-handoff guard to .NET relay BrowserIPCService
 Prevent refresh disconnect race in Ping/RemoteWebView and superseded WebView2 startup navigation
@@ -74,13 +81,8 @@ Add standalone rust/relay-bench concurrent scale benchmark
 Remove REMOTEWEBVIEW_GRPC_ADDR and GrpcBaseUri from relay and client controls; return MirrorWaitingPage HTML
 Export trusted dev cert PEM before Import-PfxCertificate and log health-check error
 Serve Rust relay HTTP, gRPC, and gRPC-Web on single HTTPS port and clean up 2-port client code
-Wait up to 60s for session registration in /app, /{id}, and /mirror handlers
-Replay message_history to attaching browsers and long-poll /wait/{id} in Rust relay
-Allow BrowserIPC.SendMessage to claim initial primary before ReceiveMessage and fix WPF ServerUri thread capture
-Fix Rust relay base href, file_tx startup wait, and plain-HTTP GrpcBaseUri discovery
-Default Windows tests relay to auto (Rust on codex/rust-server) and fix TestGrpcBaseUriPropertyLate
 
-Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2...7a9204aa7d05fc92e5e87122ef83ea6afc9c5587</PackageReleaseNotes>
+Full list: https://github.com/budcribar/RemoteBlazorWebView/commits/HEAD</PackageReleaseNotes>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
