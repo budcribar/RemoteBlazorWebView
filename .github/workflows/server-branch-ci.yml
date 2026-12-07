@@ -25,6 +25,7 @@ on:
       - 'src/RemoteBlazorWebView.SourceGenerators/**'
       - 'src/RemoteBlazorWebView.RemoteComponents/**'
       - 'src/RemoteBlazorWebView.RemoteComponents.Generators/**'
+      - 'src/RemoteWebView.AppMessages.Generators/**'
       - 'src/Protos/**'
       - 'eng/NativeToolchain.ps1'
       - 'test/StaticContentCache.ServiceTests/**'
@@ -36,6 +37,7 @@ on:
       - '.github/workflows/fast-tests.yml'
       - 'test/RemoteBlazorWebView.SourceGenerators.Tests/**'
       - 'test/RemoteBlazorWebView.RemoteComponents.Tests/**'
+      - 'test/RemoteWebView.AppMessages.Tests/**'
       - 'test/RunTests.ToolchainTests.ps1'
       - 'Dockerfile'
       - 'global.json'
@@ -125,6 +127,7 @@ jobs:
             test/RemoteWebView.RemoteTicket.Tests/RemoteWebView.RemoteTicket.Tests.csproj
             test/RemoteBlazorWebView.SourceGenerators.Tests/RemoteBlazorWebView.SourceGenerators.Tests.csproj
             test/RemoteBlazorWebView.RemoteComponents.Tests/RemoteBlazorWebView.RemoteComponents.Tests.csproj
+            test/RemoteWebView.AppMessages.Tests/RemoteWebView.AppMessages.Tests.csproj
           )
           for project in "${projects[@]}"; do
             dotnet build "$project" "${common[@]}"
@@ -141,6 +144,7 @@ jobs:
             "test/RemoteWebView.RemoteTicket.Tests/RemoteWebView.RemoteTicket.Tests.csproj:RemoteWebView.RemoteTicket.Tests.trx"
             "test/RemoteBlazorWebView.SourceGenerators.Tests/RemoteBlazorWebView.SourceGenerators.Tests.csproj:RemoteBlazorWebView.SourceGenerators.Tests.trx"
             "test/RemoteBlazorWebView.RemoteComponents.Tests/RemoteBlazorWebView.RemoteComponents.Tests.csproj:RemoteBlazorWebView.RemoteComponents.Tests.trx"
+            "test/RemoteWebView.AppMessages.Tests/RemoteWebView.AppMessages.Tests.csproj:RemoteWebView.AppMessages.Tests.trx"
           )
           failed=0
           for entry in "${suites[@]}"; do

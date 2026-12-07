@@ -50,6 +50,7 @@ jobs:
             test/RemoteWebView.RemoteTicket.Tests/RemoteWebView.RemoteTicket.Tests.csproj
             test/RemoteBlazorWebView.SourceGenerators.Tests/RemoteBlazorWebView.SourceGenerators.Tests.csproj
             test/RemoteBlazorWebView.RemoteComponents.Tests/RemoteBlazorWebView.RemoteComponents.Tests.csproj
+            test/RemoteWebView.AppMessages.Tests/RemoteWebView.AppMessages.Tests.csproj
           )
           for project in "${projects[@]}"; do
             echo "=== $project ==="
