@@ -1,3 +1,4 @@
+using System.Linq;
 using Google.Protobuf;
 
 namespace PeakSWC.RemoteWebView
@@ -29,12 +30,7 @@ namespace PeakSWC.RemoteWebView
         {
             if (string.IsNullOrEmpty(name) || name.Length > MaxNameLength)
                 return false;
-            foreach (var c in name)
-            {
-                if (c <= ' ' || c > '~')
-                    return false;
-            }
-            return true;
+            return name.All(c => c > ' ' && c <= '~');
         }
     }
 
