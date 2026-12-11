@@ -11,9 +11,9 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Google.Protobuf" Version="3.37.0" />
     <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
-    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+    <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" />
     <Protobuf Include="../../Protos/webview.proto" GrpcServices="Client" Link="Protos/webview.proto" />
     <Protobuf Include="../../Protos/agent.proto" GrpcServices="Client" Link="Protos/agent.proto" />
     <!-- Compile the production file client into the benchmark without pulling in its unrelated WebAssembly JS bundle. -->

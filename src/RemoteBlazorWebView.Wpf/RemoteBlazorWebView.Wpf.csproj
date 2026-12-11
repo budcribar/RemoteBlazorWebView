@@ -98,7 +98,7 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2..
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Google.Protobuf" Version="3.36.2" />
+		<PackageReference Include="Google.Protobuf" Version="3.37.0" />
 		<PackageReference Include="Microsoft.AspNetCore.Components.WebView.Wpf" Version="11.0.20" />
 	</ItemGroup>
 

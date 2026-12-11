@@ -156,7 +156,7 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2..
     <!-- Azure.Identity, Microsoft.Graph.Beta (83 MB) with its Graph.Core/Kiota pins, JwtBearer and Hosting.WindowsServices
          were referenced here but no code used them. The Azure AD B2C packages (Identity.Web, OpenIdConnect, Newtonsoft.Json)
          come with RemoteWebViewService.AzureB2C, so builds without it (NoAuthorization, RelayAot) don't carry them. -->
-    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Google.Protobuf" Version="3.37.0" />
     <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
     <PackageReference Include="Grpc.AspNetCore.Web" Version="2.85.0" />
 	<PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="11.0.1" />
