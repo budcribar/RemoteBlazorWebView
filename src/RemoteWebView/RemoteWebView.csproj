@@ -28,9 +28,16 @@
     <LangVersion>latest</LangVersion>
     <PackageProjectUrl>https://github.com/budcribar/RemoteBlazorWebView</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>Based on maui 11.0.0.4
+    <PackageReleaseNotes>Based on maui 11.0.1
 
-Changes (no tag yet)
+Changes since 11.0.0-rc2
+Relay: UseRecording command for simulated PCs (#161)
+Answer AppMessageIPC.Send in the Rust relay (#160)
+Bump uuid and jest-junit in /src/RemoteWebView.Blazor.JS/Web.JS (#148)
+Bump terser from 5.42.0 to 5.51.4 in /src/RemoteWebView.Blazor.JS (#149)
+Bump cross-spawn from 7.0.6 to 7.1.2 in /src/RemoteWebView.Blazor.JS (#150)
+Sonar: app-message fixes (S6667, S3776, S3267) (#158)
+Set VersionPrefix to 11.0.0.4 and apply 11.0.0.4 PackageReleaseNotes (#159)
 Upgrade github/codeql-action to v4 in CodeQL workflow
 Build RemoteWebView.AppMessages.Tests in the Windows test setup (#157)
 Add typed app message contracts (PeakSWC.RemoteWebView.AppMessages generator) (#156)
@@ -76,14 +83,8 @@ Fix HTTP/2 multi-cookie auth for SetPrimary/control handoff and forward particip
 Add CORS to /health, report Rust version+commit, and populate Linux peak RSS
 Intercept mirror-scroll: in BrowserIpc::send_message so it never reaches the desktop Blazor IPC parser
 Enable HTTP/2 keepalive pings (30s/60s) on Rust relay for Railway TCP proxy
-Copy icons/ into Rust Dockerfile and switch reqwest to rustls-tls for distroless
-Add Railway Rust Dockerfile with .NET fallback, CI relay variable switch, and perf summary
-Add standalone rust/relay-bench concurrent scale benchmark
-Remove REMOTEWEBVIEW_GRPC_ADDR and GrpcBaseUri from relay and client controls; return MirrorWaitingPage HTML
-Export trusted dev cert PEM before Import-PfxCertificate and log health-check error
-Serve Rust relay HTTP, gRPC, and gRPC-Web on single HTTPS port and clean up 2-port client code
 
-Full list: https://github.com/budcribar/RemoteBlazorWebView/commits/HEAD</PackageReleaseNotes>
+Full list: https://github.com/budcribar/RemoteBlazorWebView/compare/11.0.0-rc2...e350e8dbb46ae808336932551a369c2998be2cc6</PackageReleaseNotes>
     <PlatformTarget>AnyCPU</PlatformTarget>
   </PropertyGroup>
 
@@ -107,16 +108,16 @@ Full list: https://github.com/budcribar/RemoteBlazorWebView/commits/HEAD</Packag
 
   <ItemGroup>
     <Protobuf Include="..\Protos\webview.proto" GrpcServices="Client" Link="Protos\webview.proto" />
-    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Google.Protobuf" Version="3.37.0" />
     <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Components.WebView" Version="11.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebView" Version="11.0.1" />
 	
-	  <PackageReference Include="Grpc.Tools" Version="2.85.0">
+	  <PackageReference Include="Grpc.Tools" Version="2.86.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-	  <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+	  <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
 	
   </ItemGroup>
 

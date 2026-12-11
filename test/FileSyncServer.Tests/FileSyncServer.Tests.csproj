@@ -29,24 +29,24 @@
 	<ItemGroup>
 		<Folder Include="TestResults\" />
 		<Protobuf Include="..\..\..\Protos\webview.proto" GrpcServices="Client" Link="Protos\webview.proto" />
-		<PackageReference Include="coverlet.collector" Version="10.1.0">
+		<PackageReference Include="coverlet.collector" Version="10.1.1">
 		  <PrivateAssets>all</PrivateAssets>
 		  <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 		</PackageReference>
 		<PackageReference Include="FluentAssertions" Version="8.11.0" />
-		<PackageReference Include="Google.Protobuf" Version="3.36.2" />
+		<PackageReference Include="Google.Protobuf" Version="3.37.0" />
 		<PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
 		<PackageReference Include="Grpc.Net.ClientFactory" Version="2.85.0" />
 		<PackageReference Include="Grpc.Net.Client.Web" Version="2.85.0" />
-		<PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
-		<PackageReference Include="System.Management" Version="11.0.0" />
-		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
-		<PackageReference Include="Microsoft.Playwright" Version="1.64.1" />
+		<PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+		<PackageReference Include="System.Management" Version="11.0.1" />
+		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+		<PackageReference Include="Microsoft.Playwright" Version="1.65.2" />
 		<ProjectReference Include="..\..\src\RemoteBlazorWebView.Wpf\RemoteBlazorWebView.Wpf.csproj" />
 		<PackageReference Include="xunit" Version="2.9.3" />
-		<PackageReference Include="Serilog.Extensions.Logging.File" Version="3.0.0" />
-		<PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
+		<PackageReference Include="Serilog.Extensions.Logging.File" Version="11.0.0" />
+		<PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 			<PrivateAssets>all</PrivateAssets>
 		</PackageReference>
