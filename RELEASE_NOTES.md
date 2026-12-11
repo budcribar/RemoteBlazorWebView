@@ -1,6 +1,10 @@
 # Release notes
 
-## 11.0.1.1
+## 11.0.1
+
+Updated for .NET 11.0.1 (SDK `11.0.101`, ASP.NET Core `11.0.1`, MAUI WebView packages `11.0.20`), including upstream `Web.JS` `FocusOnNavigate` and `Virtualize` fixes from `dotnet/aspnetcore` `v11.0.1` and `SharedSource` logging updates from `dotnet/maui` `11.0.20`, plus typed `[AppMessageContract]` relay calls (`PeakSWC.RemoteWebView.AppMessages`) and `UseRecording` relay simulation support.
+
+## 11.0.0.1 – 11.0.0.4
 
 Synced with `net10` through PR #121 (`10.0.15.2`, `10.0.15.3`, and subsequent relay/agent updates). Upgrade the relay (RemoteWebViewService) and the packages together.
 

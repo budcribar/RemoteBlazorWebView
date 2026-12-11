@@ -10,8 +10,8 @@ static class Program
     // Optional pins. Env vars ASPNETCORE_TAG and MAUI_TAG override these.
     // When set, the tag archive URL is used directly and the GitHub tag scan is skipped.
     // A 404 falls back to the scan.
-    private const string? AspNetCoreTagHint = "v11.0.0";
-    private const string? MauiTagHint = "11.0.10";
+    private const string? AspNetCoreTagHint = "v11.0.1";
+    private const string? MauiTagHint = "11.0.20";
     private const string RelativePath = "../../../../../";
     private static readonly string RepoPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "..", ".."));
 
@@ -174,7 +174,7 @@ static class Program
     static void CopyWebJSFiles(string destinationPath)
     {
         var webJSTarget = Path.Combine(RelativePath, @"RemoteWebView.Blazor.JS/Web.JS");
-        var webJSource = Path.Combine(Path.GetDirectoryName(destinationPath) ?? "", Path.GetFileNameWithoutExtension(destinationPath), @"src/components/Web.JS");
+        var webJSource = Path.Combine(Path.GetDirectoryName(destinationPath) ?? "", Path.GetFileNameWithoutExtension(destinationPath), @"src/Components/Web.JS");
 
         Console.WriteLine($"Copying Web.JS files from {webJSource} to {webJSTarget}");
         var ours = ReadOurWebJSFiles(webJSTarget);
@@ -192,10 +192,11 @@ static class Program
     }
 
     /// <summary>
-    /// Files in Web.JS that belong to this repository, not to aspnetcore: the bundle's own tsconfig.json extends the first.
+    /// Files in Web.JS that belong to this repository, not to aspnetcore: the bundle's own tsconfig.json extends the first,
+    /// and CI runs 'npm ci' against package-lock.json (upstream uses Yarn and does not ship an npm lockfile).
     /// They are read before Web.JS is replaced and written back afterwards, unless upstream brings a file of the same name.
     /// </summary>
-    static readonly string[] OurWebJSFiles = ["src/tsconfig.json", "src/webpack.config.js"];
+    static readonly string[] OurWebJSFiles = ["src/tsconfig.json", "src/webpack.config.js", "package-lock.json"];
 
     static Dictionary<string, byte[]> ReadOurWebJSFiles(string webJS)
     {
@@ -310,6 +311,12 @@ static class Program
             "\"@microsoft/dotnet-runtime\": \"*\"",
             "\"@microsoft/dotnet-runtime\": \"file:../dotnet-runtime\"",
             "\"@microsoft/dotnet-runtime\": \"file:../dotnet-runtime\"");
+
+        // Keep Dependabot's jest-junit 17 / uuid 14 bump (#148) in sync with Web.JS/package-lock.json.
+        PatchWebJSFile(Path.Combine(webJS, "package.json"),
+            "\"jest-junit\": \"^16.0.0\"",
+            "\"jest-junit\": \"^17.0.0\"",
+            "\"jest-junit\": \"^17.0.0\"");
 
         // Imported by the circuit code; added here when the upstream tree does not carry it, so the bundle builds.
         string reconnectEvent = Path.Combine(webJS, "src", "Platform", "Circuits", "ReconnectStateChangedEvent.ts");

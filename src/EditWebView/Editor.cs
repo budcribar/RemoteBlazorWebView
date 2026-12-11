@@ -69,22 +69,27 @@ namespace EditWebView
         {
             const string newMethod = @"public void NavigateToString(string htmlContent)
         {
+            var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
-                await _webviewReadyTask;
-                _webview.NavigateToString(htmlContent);
+                if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    _webview.NavigateToString(htmlContent);
             });
         }
         /// <summary>Loads a URL in this control's WebView once it is initialized (CoreWebView2 is null until then).</summary>
         public void NavigateToUrl(Uri url)
         {
+            var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
-                if (await _webviewReadyTask)
+                if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.CoreWebView2.Navigate(url.AbsoluteUri);
             });
         }";
 
+            Patch("volatile bool _isDisposing;",
+                "volatile bool _isDisposing;\n\t\tprivate int _navigationVersion;",
+                "superseded startup navigation counter");
             Replace("protected override void SendMessage(string message)", newMethod + "\n        protected override void SendMessage(string message)");
             Replace("using Microsoft.AspNetCore.Components.WebView.WindowsForms;", "using PeakSWC.RemoteBlazorWebView.WindowsForms;");
             Replace("using Microsoft.AspNetCore.Components.WebView.Wpf;", "using PeakSWC.RemoteBlazorWebView.Wpf;");
@@ -137,12 +142,18 @@ namespace EditWebView
             ChangeReport.Patches.Add((_fileName, $"applied, {what}", false));
         }
 
-        /// <summary>A time limit on the regex, which the static analysis asks for on a pattern matched against request paths.</summary>
+        /// <summary>A time limit on the regex and System.Threading.Lock fields, matching this repository's static analysis rules.</summary>
         private void EditStaticContentHotReloadManager()
         {
             Patch("new Regex(\"^_content/(?<AssemblyName>[^/]+)/(?<RelativePath>.*)\");",
                 "new Regex(\"^_content/(?<AssemblyName>[^/]+)/(?<RelativePath>.*)\", RegexOptions.None, TimeSpan.FromSeconds(1));",
                 "regex time limit");
+            Patch("private static readonly object _updatedContentLock = new();",
+                "private static readonly Lock _updatedContentLock = new();",
+                "System.Threading.Lock for _updatedContentLock");
+            Patch("private readonly object _lock = new();",
+                "private readonly Lock _lock = new();",
+                "System.Threading.Lock for AttachmentState._lock");
         }
 
         /// <summary>
@@ -209,10 +220,30 @@ namespace EditWebView
             // MAUI defaults UseCompositionControl to true. That selects WebView2CompositionControl,
             // whose D3D path loads Microsoft.Windows.SDK.NET. A normal WPF publish does not ship
             // that assembly, so Show() throws FileNotFoundException. Keep the HWND WebView2 unless
-            // the app opts in.
+            // the app opts in, and keep XML docs/comments accurate for that default.
+            Replace(
+                "\t\t\ttypeMetadata: new PropertyMetadata(true, OnUseCompositionControlPropertyChanged));",
+                "\t\t\t// Composition is opt-in. WebView2CompositionControl.TryInitializeD3DImage requires\n" +
+                "\t\t\t// Microsoft.Windows.SDK.NET, which a normal WPF publish does not deploy, so the\n" +
+                "\t\t\t// default HWND WebView2 is what actually starts.\n" +
+                "\t\t\ttypeMetadata: new PropertyMetadata(false, OnUseCompositionControlPropertyChanged));");
             Replace(
                 "new PropertyMetadata(true, OnUseCompositionControlPropertyChanged)",
                 "new PropertyMetadata(false, OnUseCompositionControlPropertyChanged)");
+            Replace(
+                "\t\t\t// Default to the composition control; OnUseCompositionControlPropertyChanged will\n" +
+                "\t\t\t// update this if UseCompositionControl is set to false before the control is initialized.",
+                "\t\t\t// Use the HWND WebView2 unless UseCompositionControl was set before this constructor.");
+            Replace(
+                "\t\t/// When <see cref=\"UseCompositionControl\"/> is <see langword=\"true\"/> (the default), this is a\n" +
+                "\t\t/// <see cref=\"WebView2CompositionControl\"/>; otherwise it is a <see cref=\"WebView2Control\"/>.",
+                "\t\t/// When <see cref=\"UseCompositionControl\"/> is <see langword=\"true\"/>, this is a\n" +
+                "\t\t/// <see cref=\"WebView2CompositionControl\"/>; otherwise (the default) it is a <see cref=\"WebView2Control\"/>.");
+            Replace(
+                "\t\t/// Defaults to <see langword=\"true\"/>.",
+                "\t\t/// Defaults to <see langword=\"false\"/>. Set this to <see langword=\"true\"/> only when the\n" +
+                "\t\t/// application also deploys Microsoft.Windows.SDK.NET, which the composition control loads\n" +
+                "\t\t/// while creating its D3D image.");
             // UseCompositionControl defaults to true in the MAUI source, so the child is a WebView2CompositionControl and the
             // WebView2Control cast above does not match. IWebView2.AllowExternalDrop exists in the pinned
             // Microsoft.Web.WebView2 1.0.4258.31 package and maps to CoreWebView2Controller.AllowExternalDrop
