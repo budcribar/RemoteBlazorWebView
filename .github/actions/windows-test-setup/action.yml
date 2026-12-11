@@ -16,13 +16,12 @@ inputs:
 runs:
   using: composite
   steps:
-    # global.json pins 10.0.404 with rollForward latestMinor. This step
-    # installs the 10.0.x band, which satisfies that roll-forward.
+    # Install the .NET SDK pinned by global.json (with rollForward latestMinor).
     # The MAUI workload is not required: these tests do not build MAUI apps.
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: 10.0.x
+        global-json-file: global.json
         cache: true
         cache-dependency-path: "**/*.csproj"
 
