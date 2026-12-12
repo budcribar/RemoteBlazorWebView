@@ -61,6 +61,7 @@ message AgentHello {
   // 18 is the RPCD agent's own AgentLastUpdate last_update (its copy of this file); keep it free here.
   reserved 18;
   string simulated_recording = 19;           // a simulated PC: the name of the recording it plays ("HP-8CBE-20261206-1408"); empty otherwise
+  int64 test_plan_revision = 20;             // the version of the shop's test list saved on the PC (RPCD's test-settings.json); 0 = none, built-in presets
 }
 
 message Heartbeat {
@@ -74,6 +75,9 @@ message Heartbeat {
   PowerSource power_source = 8;         // as in AgentHello
   string activity_summary = 9;          // short human-readable current activity (e.g. "Stress tests · 2/4 CPU Stress"), empty when idle
   string activity_kind = 10;            // machine-readable kind: "", "check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics"
+  // 11 and 12 are agent_version and last_update in the RPCD agent's copy of this file; keep them free here.
+  reserved 11, 12;
+  int64 test_plan_revision = 13;        // as in AgentHello
 }
 
 // Where the PC gets its power. A desktop with no battery reports POWER_AC.
@@ -546,6 +550,7 @@ message AgentInfo {
   reserved 24;
   string simulated_recording = 25;           // from AgentHello: the recording a simulated PC plays; empty otherwise
   string activity_kind = 23;                 // from Heartbeat; machine-readable kind ("check", "sequence", "stress_suite", "benchmark", "fix", "service_workflow", "scheduled_metrics", or "")
+  int64 test_plan_revision = 26;             // from the last hello or heartbeat: the shop test list version saved on the PC (0 = none)
 }
 
 message AgentList {

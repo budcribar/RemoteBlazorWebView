@@ -269,6 +269,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.BootTime = hello.BootTime?.Clone();
                 info.MetricsScheduleRevision = hello.MetricsScheduleRevision;
                 info.AlertSettingsRevision = hello.AlertSettingsRevision;
+                info.TestPlanRevision = hello.TestPlanRevision;
                 info.UtcOffsetMinutes = hello.UtcOffsetMinutes;
                 info.PowerSource = hello.PowerSource;
                 info.OsArchitecture = NormalizeArchitecture(hello.OsArchitecture);
@@ -363,6 +364,7 @@ namespace PeakSWC.RemoteWebView.Agents
                     || info.CachedAppVersion != heartbeat.CachedAppVersion
                     || info.MetricsScheduleRevision != heartbeat.MetricsScheduleRevision
                     || info.AlertSettingsRevision != heartbeat.AlertSettingsRevision
+                    || info.TestPlanRevision != heartbeat.TestPlanRevision
                     || info.UtcOffsetMinutes != heartbeat.UtcOffsetMinutes
                     || info.PowerSource != heartbeat.PowerSource
                     || info.ActivitySummary != heartbeat.ActivitySummary
@@ -376,6 +378,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 info.CachedAppVersion = heartbeat.CachedAppVersion;
                 info.MetricsScheduleRevision = heartbeat.MetricsScheduleRevision;
                 info.AlertSettingsRevision = heartbeat.AlertSettingsRevision;
+                info.TestPlanRevision = heartbeat.TestPlanRevision;
                 info.UtcOffsetMinutes = heartbeat.UtcOffsetMinutes;
                 info.PowerSource = heartbeat.PowerSource;
                 info.ActivitySummary = heartbeat.ActivitySummary;
