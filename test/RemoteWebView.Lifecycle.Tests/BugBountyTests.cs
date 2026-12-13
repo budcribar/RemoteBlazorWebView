@@ -1391,6 +1391,8 @@ public class BugBountyTests
         callField.SetValue(manager, dummyCall);
 
         await manager.CloseAsync();
+        // A second CloseAsync (e.g. Shutdown() followed by DisposeAsyncCore()) must be a safe no-op.
+        await manager.CloseAsync();
 
         Assert.True(writer.Completed);
         Assert.True(disposed);

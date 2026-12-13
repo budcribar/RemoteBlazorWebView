@@ -83,6 +83,7 @@ namespace PeakSWC.RemoteWebView
         private int disconnectedFired;
         private readonly object bootLock = new();
         private WebViewIPC.WebViewIPCClient? client = null;
+        private ClientFileSyncManager? fileClient;
         private readonly CancellationTokenSource cts = new();
         private int _disposed;
         #endregion
@@ -148,7 +149,7 @@ namespace PeakSWC.RemoteWebView
                     FireDisconnected(exception);
                     throw exception;
                 }
-                var fileClient = new ClientFileSyncManager(client, blazorWebView.Id, HostHtmlPath, fileProvider, FireDisconnected, logger, StaticContentCacheControl.ProviderOrDefault(blazorWebView.StaticContentCacheControlProvider));
+                fileClient = new ClientFileSyncManager(client, blazorWebView.Id, HostHtmlPath, fileProvider, FireDisconnected, logger, StaticContentCacheControl.ProviderOrDefault(blazorWebView.StaticContentCacheControlProvider));
                 fileClient.HandleServerRequests(cts.Token);
 
                 MonitorPingTask(blazorWebView,client);
@@ -445,7 +446,13 @@ namespace PeakSWC.RemoteWebView
 
         void Shutdown()
         {
-            Dispatcher?.InvokeAsync(() => Client()?.Shutdown(new IdMessageRequest { Id = blazorWebView.Id.ToString() }, cancellationToken: CancellationToken.None));
+            var fc = fileClient;
+            Dispatcher?.InvokeAsync(async () =>
+            {
+                if (fc is not null)
+                    await fc.CloseAsync().ConfigureAwait(false);
+                Client()?.Shutdown(new IdMessageRequest { Id = blazorWebView.Id.ToString() }, cancellationToken: CancellationToken.None);
+            });
         }
 
         void FireReadyToConnect()
@@ -539,6 +546,10 @@ namespace PeakSWC.RemoteWebView
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1)
                 return;
+
+            Interlocked.Exchange(ref disconnectedFired, 1);
+            if (fileClient is { } fc)
+                await fc.CloseAsync().ConfigureAwait(false);
 
             cts.Cancel();
             cts.Dispose();
