@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response as GrpcResponse, Status, Streaming};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{Event as TraceEvent, Subscriber, info, warn};
+use tracing::{Event as TraceEvent, Subscriber, debug, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
 use uuid::Uuid;
 
@@ -169,40 +169,58 @@ impl VoiceRoom {
             state: std::sync::Mutex::new(VoiceState::default()),
         }))
     }
-    fn join(&self, key: &str, tx: mpsc::Sender<String>) -> Option<bool> {
-        let mut s = self.state.lock().ok()?;
-        let host = constant_time_eq(key.as_bytes(), self.host_key.as_bytes());
-        if host {
+    fn join(&self, key: &str, tx: mpsc::Sender<String>) -> Result<bool, &'static str> {
+        let Ok(mut s) = self.state.lock() else {
+            return Err("lock_poisoned");
+        };
+        if constant_time_eq(key.as_bytes(), self.host_key.as_bytes()) {
+            if s.host.is_some() {
+                return Err("host_already_connected");
+            }
             s.host = Some(VoicePeer { tx });
-            return Some(true);
+            return Ok(true);
         }
-        if constant_time_eq(key.as_bytes(), self.controller_key.as_bytes())
-            && (s.mirror_granted || !s.controller_connected)
-        {
+        if constant_time_eq(key.as_bytes(), self.controller_key.as_bytes()) {
+            let controller_open = if s.mirror_granted {
+                s.controller.is_none()
+            } else {
+                !s.controller_connected
+            };
+            if !controller_open {
+                return Err("controller_already_connected");
+            }
             s.controller_connected = true;
             s.controller = Some(VoicePeer { tx });
-            return Some(false);
+            return Ok(false);
         }
-        None
+        Err("unrecognized_key")
     }
-    fn take_page_key(&self, cookie: Option<&str>) -> Option<String> {
+    fn grant_controller(&self) -> Option<String> {
         let mut s = self.state.lock().ok()?;
-        if let Some(key) = cookie {
-            if constant_time_eq(key.as_bytes(), self.page_key.as_bytes()) && !s.page_claimed {
-                s.page_claimed = true;
-                return Some(self.controller_key.clone());
-            }
-            return None;
-        }
         if s.page_granted {
             return None;
         }
         s.page_granted = true;
         Some(self.page_key.clone())
     }
-    fn take_mirror_key(&self) -> Option<String> {
+    fn take_controller_page(&self, cookie: Option<&str>) -> Option<String> {
+        let key = cookie?;
+        if !constant_time_eq(key.as_bytes(), self.page_key.as_bytes()) {
+            return None;
+        }
+        let mut s = self.state.lock().ok()?;
+        if s.page_claimed {
+            return None;
+        }
+        s.page_claimed = true;
+        Some(self.controller_key.clone())
+    }
+    fn take_controller_for_mirror(&self) -> Option<String> {
         let mut s = self.state.lock().ok()?;
         if (s.page_granted || s.page_claimed) && !s.mirror_granted {
+            return None;
+        }
+        if s.controller.is_some() {
             return None;
         }
         s.page_granted = true;
@@ -3419,13 +3437,28 @@ impl WebViewIpc for WebViewService {
         let session_reader = session.clone();
         let state_close = self.state.clone();
         tokio::spawn(async move {
+            let mut closed_rx = session_reader.closed_tx.subscribe();
             loop {
-                match inbound.message().await {
-                    Ok(Some(response)) => process_client_response(&session_reader, response).await,
-                    Ok(None) => break,
-                    Err(error) => {
-                        warn!(session_id = %session_reader.id, %error, "file stream read failed");
-                        break;
+                if *closed_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    changed = closed_rx.changed() => {
+                        if changed.is_err() || *closed_rx.borrow() {
+                            break;
+                        }
+                    }
+                    msg = inbound.message() => match msg {
+                        Ok(Some(response)) => process_client_response(&session_reader, response).await,
+                        Ok(None) => break,
+                        Err(error) => {
+                            if *session_reader.closed_tx.borrow() || is_benign_stream_disconnect(&error) {
+                                debug!(session_id = %session_reader.id, %error, "file stream closed by peer");
+                            } else {
+                                warn!(session_id = %session_reader.id, %error, "file stream read failed");
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -5720,9 +5753,12 @@ async fn voice_socket(mut socket: WebSocket, session: Arc<Session>) {
         return;
     };
     let (tx, mut rx) = mpsc::channel::<String>(64);
-    let Some(is_host) = room.join(&key, tx.clone()) else {
-        warn!(session_id = %session.id, "voice_socket closed: key rejected by VoiceRoom::join");
-        return;
+    let is_host = match room.join(&key, tx.clone()) {
+        Ok(is_host) => is_host,
+        Err(reason) => {
+            warn!(session_id = %session.id, reason, "voice_socket closed: key rejected by VoiceRoom::join");
+            return;
+        }
     };
     let stun = env::var("Voice__StunUrl")
         .or_else(|_| env::var("VOICE_STUN_URL"))
@@ -5978,7 +6014,7 @@ async fn start_app(
     if !owner_request {
         if let Some(voice) = &session.voice {
             let name = format!("rwv-voice-{id}");
-            if let Some(page_key) = voice.take_page_key(None) {
+            if let Some(page_key) = voice.grant_controller() {
                 page_cookie = Some(format!(
                     "{name}={page_key}; Path=/{id}; HttpOnly; Secure; SameSite=Lax; Max-Age=60"
                 ));
@@ -6017,6 +6053,10 @@ async fn start_app(
         }
     }
     if let Some(cookie) = page_cookie {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
         if let Ok(cookie) = HeaderValue::from_str(&cookie) {
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
@@ -6332,7 +6372,7 @@ async fn root_page(
     let controller_key = session
         .voice
         .as_ref()
-        .and_then(|voice| voice.take_page_key(voice_cookie.as_deref()));
+        .and_then(|voice| voice.take_controller_page(voice_cookie.as_deref()));
     let had_voice_key = controller_key.is_some();
     if !session
         .in_use
@@ -6469,7 +6509,7 @@ async fn mirror_page(
         session
             .voice
             .as_ref()
-            .and_then(|voice| voice.take_mirror_key())
+            .and_then(|voice| voice.take_controller_for_mirror())
     } else {
         None
     };
@@ -6933,6 +6973,32 @@ fn text_response(status: StatusCode, text: &str) -> Response<Body> {
         .unwrap()
 }
 
+fn is_benign_stream_disconnect(error: &Status) -> bool {
+    if matches!(error.code(), tonic::Code::Cancelled) {
+        return true;
+    }
+    let mut current = std::error::Error::source(error);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+        }
+        current = err.source();
+    }
+    let formatted = format!("{error:?}");
+    formatted.contains("UnexpectedEof")
+        || formatted.contains("without sending TLS close_notify")
+        || formatted.contains("ConnectionReset")
+        || formatted.contains("BrokenPipe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7014,5 +7080,112 @@ mod tests {
         assert!(!secret_matches("secret", "secret1"));
         assert!(!secret_matches("", ""));
     }
+
+    #[test]
+    fn voice_room_owner_root_page_without_cookie_does_not_take_grant_or_block_mirror() {
+        let host_key = "A".repeat(64);
+        let room = VoiceRoom::create(&host_key).unwrap();
+
+        // Owner's /app/{id}?role=owner skips grant_controller() and redirects to /{id} with no rwv-voice cookie.
+        assert_eq!(room.take_controller_page(None), None);
+
+        // Host connects via locally injected hostKey; remote technician opens /mirror/{id} and gets controller_key.
+        let (host_tx, _host_rx) = mpsc::channel(4);
+        assert_eq!(room.join(&host_key, host_tx), Ok(true));
+
+        let mirror_key = room
+            .take_controller_for_mirror()
+            .expect("mirror must still receive controller voice key after owner loads /{id}");
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        assert_eq!(room.join(&mirror_key, ctrl_tx), Ok(false));
+    }
+
+    #[test]
+    fn voice_room_plain_app_page_grants_once_and_blocks_mirror() {
+        let room = VoiceRoom::create(&"B".repeat(64)).unwrap();
+
+        let cookie = room.grant_controller().expect("first /app grant");
+        assert_eq!(room.grant_controller(), None);
+        assert_eq!(room.take_controller_for_mirror(), None);
+
+        // Cookie token itself is not accepted by join; only the redeemed controller_key is.
+        let (bad_tx, _bad_rx) = mpsc::channel(4);
+        assert_eq!(room.join(&cookie, bad_tx), Err("unrecognized_key"));
+
+        let controller_key = room
+            .take_controller_page(Some(&cookie))
+            .expect("redeem /app cookie once");
+        assert_eq!(room.take_controller_page(Some(&cookie)), None);
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        assert_eq!(room.join(&controller_key, ctrl_tx.clone()), Ok(false));
+
+        // Non-mirror /app controller grant connects once even after leave.
+        room.leave(false, &ctrl_tx);
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(4);
+        assert_eq!(
+            room.join(&controller_key, ctrl_tx2),
+            Err("controller_already_connected")
+        );
+    }
+
+    #[test]
+    fn voice_room_mirror_blocks_second_viewer_while_connected_and_recovers_after_refresh() {
+        let room = VoiceRoom::create(&"C".repeat(64)).unwrap();
+
+        // A preview fetch that never connects does not consume the mirror grant.
+        let preview_key = room.take_controller_for_mirror().unwrap();
+        let active_key = room.take_controller_for_mirror().unwrap();
+        assert_eq!(preview_key, active_key);
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        assert_eq!(room.join(&active_key, tx1.clone()), Ok(false));
+
+        // While connected, a second mirror viewer gets no key and cannot hijack the slot.
+        assert_eq!(room.take_controller_for_mirror(), None);
+        let (tx2, _rx2) = mpsc::channel(4);
+        assert_eq!(
+            room.join(&active_key, tx2),
+            Err("controller_already_connected")
+        );
+
+        // After the remote user's page disconnects (refresh), the new page gets voice again.
+        room.leave(false, &tx1);
+        let refreshed_key = room
+            .take_controller_for_mirror()
+            .expect("mirror voice recovers after refresh");
+        let (tx3, _rx3) = mpsc::channel(4);
+        assert_eq!(room.join(&refreshed_key, tx3), Ok(false));
+    }
+
+    #[test]
+    fn voice_room_host_blocks_duplicate_host_until_leave() {
+        let host_key = "D".repeat(64);
+        let room = VoiceRoom::create(&host_key).unwrap();
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        assert_eq!(room.join(&host_key, tx1.clone()), Ok(true));
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        assert_eq!(room.join(&host_key, tx2), Err("host_already_connected"));
+
+        room.leave(true, &tx1);
+        let (tx3, _rx3) = mpsc::channel(4);
+        assert_eq!(room.join(&host_key, tx3), Ok(true));
+    }
+
+    #[test]
+    fn is_benign_stream_disconnect_recognizes_peer_eof_and_cancelled_but_keeps_protocol_errors() {
+        let tls_eof = Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify",
+        )));
+        assert!(is_benign_stream_disconnect(&tls_eof));
+        assert!(is_benign_stream_disconnect(&Status::cancelled("client closed")));
+
+        let genuine_error = Status::internal("corrupt frame payload");
+        assert!(!is_benign_stream_disconnect(&genuine_error));
+    }
 }
+
 

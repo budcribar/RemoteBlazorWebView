@@ -25,6 +25,7 @@ namespace PeakSWC.RemoteWebView
         private readonly Action<Exception> _errorCallback;
        
         private readonly Func<BlazorWebViewStaticContentRequest, string?>? _staticContentCacheControlProvider;
+        private int _closed;
 
         public ClientFileSyncManager(WebViewIPC.WebViewIPCClient client, Guid clientId, string htmlHostPath, IFileProvider fileProvider, Action<Exception> onException, ILogger logger, Func<BlazorWebViewStaticContentRequest, string?>? staticContentCacheControlProvider = null)
         {
@@ -91,7 +92,8 @@ namespace PeakSWC.RemoteWebView
                 }
                 catch (Exception ex) 
                 {
-                    _errorCallback?.Invoke(ex);
+                    if (Volatile.Read(ref _closed) == 0 && !ct.IsCancellationRequested)
+                        _errorCallback?.Invoke(ex);
                 }
             }, ct);
         }
@@ -330,11 +332,19 @@ namespace PeakSWC.RemoteWebView
         /// </summary>
         public async Task CloseAsync()
         {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+                return;
+
             await _requestWriteLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (_requestStream != null)
                     await _requestStream.CompleteAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug(ex, "Ignored error while completing file sync request stream during close.");
             }
             finally
             {
