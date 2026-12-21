@@ -715,21 +715,27 @@ async fn authorize_agent_enrollment(
     Ok((result.group, result.issued_agent_token))
 }
 
-async fn authorize_agent_admin(
-    state: &AppState,
-    metadata: &tonic::metadata::MetadataMap,
-    mutation: bool,
-) -> Result<AgentAdminAccess, Status> {
-    let supplied = metadata
-        .get("x-admin-key")
-        .and_then(|value| value.to_str().ok());
-    let valid = state
+fn has_valid_admin_key(state: &AppState, supplied: Option<&str>) -> bool {
+    state
         .admin_key
         .as_deref()
         .zip(supplied)
         .is_some_and(|(expected, supplied)| {
             constant_time_eq(expected.as_bytes(), supplied.as_bytes())
-        });
+        })
+}
+
+async fn authorize_agent_admin(
+    state: &AppState,
+    metadata: &tonic::metadata::MetadataMap,
+    mutation: bool,
+) -> Result<AgentAdminAccess, Status> {
+    let valid = has_valid_admin_key(
+        state,
+        metadata
+            .get("x-admin-key")
+            .and_then(|value| value.to_str().ok()),
+    );
     if state.authorization_enabled {
         if valid {
             return Ok(AgentAdminAccess {
@@ -4587,7 +4593,14 @@ async fn resolve_relay_caller_scope(
     state: &AppState,
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<RelayCallerScope, Status> {
-    if !state.authorization_enabled {
+    if !state.authorization_enabled
+        || has_valid_admin_key(
+            state,
+            metadata
+                .get("x-admin-key")
+                .and_then(|value| value.to_str().ok()),
+        )
+    {
         return Ok(RelayCallerScope {
             all: true,
             groups: vec!["hp".into(), "test".into()],
@@ -6635,9 +6648,16 @@ async fn serve_file_path(
     };
     let owner_cookie = cookie_value(&headers, &format!("rbwv-owner-{id}"));
     let owner_token = session.owner_token.read().await.clone();
-    if !owner_cookie
-        .as_deref()
-        .is_some_and(|value| secret_matches(&owner_token, value))
+    let admin_ok = has_valid_admin_key(
+        &state,
+        headers
+            .get("x-admin-key")
+            .and_then(|value| value.to_str().ok()),
+    );
+    if !admin_ok
+        && !owner_cookie
+            .as_deref()
+            .is_some_and(|value| secret_matches(&owner_token, value))
         && !remote_ticket_allows_session(&state, &headers, &session.group)
     {
         return session_access_denied(&state, &headers, &format!("/{id}/{raw_path}"));
