@@ -88,6 +88,9 @@ namespace PeakSWC.RemoteWebView
 
         public async Task<AgentAdminAccessDecision> CheckAdminAccessAsync(HttpContext? httpContext, string? adminKeyHeader, AgentOptions options, CancellationToken cancellationToken = default)
         {
+            if (options.AdminKeyConfigured && options.IsAdminKeyValid(adminKeyHeader))
+                return new(Allowed: true, GroupScope: null, UnattendedAuthorized: true, CallerRole: "admin");
+
             var ticket = RemoteTicketReader.From(httpContext);
             if (string.IsNullOrEmpty(ticket))
                 return new(Allowed: false, GroupScope: "", UnattendedAuthorized: false, DenialReason: "Sign in to continue.");

@@ -720,7 +720,24 @@ async fn authorize_agent_admin(
     metadata: &tonic::metadata::MetadataMap,
     mutation: bool,
 ) -> Result<AgentAdminAccess, Status> {
+    let supplied = metadata
+        .get("x-admin-key")
+        .and_then(|value| value.to_str().ok());
+    let valid = state
+        .admin_key
+        .as_deref()
+        .zip(supplied)
+        .is_some_and(|(expected, supplied)| {
+            constant_time_eq(expected.as_bytes(), supplied.as_bytes())
+        });
     if state.authorization_enabled {
+        if valid {
+            return Ok(AgentAdminAccess {
+                admin_key_valid: true,
+                group_scope: None,
+                user_name: None,
+            });
+        }
         let ticket = remote_ticket_from_metadata(metadata);
         let Some(ticket) = ticket else {
             return Err(Status::unauthenticated("Sign in to continue."));
@@ -785,16 +802,6 @@ async fn authorize_agent_admin(
             user_name,
         });
     }
-    let supplied = metadata
-        .get("x-admin-key")
-        .and_then(|value| value.to_str().ok());
-    let valid = state
-        .admin_key
-        .as_deref()
-        .zip(supplied)
-        .is_some_and(|(expected, supplied)| {
-            constant_time_eq(expected.as_bytes(), supplied.as_bytes())
-        });
     if mutation && state.admin_key.is_some() && !valid {
         return Err(Status::permission_denied("Admin key required"));
     }

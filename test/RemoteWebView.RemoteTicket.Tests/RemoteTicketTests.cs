@@ -443,6 +443,29 @@ public class RemoteTicketTests
         Assert.True(admin.UnattendedAuthorized);
     }
 
+    [Fact]
+    public async Task RemoteTicketAgentPolicy_accepts_valid_admin_key_without_ticket()
+    {
+        using var handler = new AuthorityStub(_ => throw new InvalidOperationException("Authority should not be called for a valid admin key."));
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://authority.example/") };
+        var policy = new RemoteTicketAgentPolicy(http, Secret);
+        var options = PeakSWC.RemoteWebView.Agents.AgentOptions.Create(null, null, "op-secret");
+        var httpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+
+        var allowed = await policy.CheckAdminAccessAsync(httpContext, "op-secret", options);
+        Assert.True(allowed.Allowed);
+        Assert.Null(allowed.GroupScope);
+        Assert.True(allowed.UnattendedAuthorized);
+
+        var wrong = await policy.CheckAdminAccessAsync(httpContext, "wrong-key", options);
+        Assert.False(wrong.Allowed);
+        Assert.Equal("Sign in to continue.", wrong.DenialReason);
+
+        var missing = await policy.CheckAdminAccessAsync(httpContext, null, options);
+        Assert.False(missing.Allowed);
+        Assert.Equal("Sign in to continue.", missing.DenialReason);
+    }
+
     private static async Task<EmbeddedRemoteWebViewServer> Start(AuthorityStub handler)
     {
         var options = new RemoteWebViewServerOptions { Authorization = new RemoteTicketAuthorization() };
