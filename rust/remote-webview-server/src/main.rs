@@ -4368,9 +4368,6 @@ async fn process_client_response(session: &Session, response: ClientFileReadResp
                 session
                     .total_files_read
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                session
-                    .total_bytes_read
-                    .fetch_add(metadata.length, std::sync::atomic::Ordering::Relaxed);
                 let _ = sender.send(metadata);
             }
         }
@@ -4390,6 +4387,11 @@ async fn process_client_response(session: &Session, response: ClientFileReadResp
                 }
             };
             if let Some(sender) = sender {
+                if !file_chunk.is_empty() {
+                    session
+                        .total_bytes_read
+                        .fetch_add(file_chunk.len() as i64, std::sync::atomic::Ordering::Relaxed);
+                }
                 let _ = sender.send(Bytes::from(file_chunk)).await;
             }
         }
