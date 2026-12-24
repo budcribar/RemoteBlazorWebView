@@ -88,6 +88,17 @@ public class AllowExternalDropTests
         Assert.Contains("protected bool IsDisposed => _isDisposed;", wpfOutput, StringComparison.Ordinal);
         Assert.Contains("_webviewManager.AttachLocalWebView(webView);", wpfOutput, StringComparison.Ordinal);
 
+        var winFormsOutput = RunEditor(
+            inputRelativeDirectory: "WindowsForms",
+            inputFileName: "BlazorWebView.cs",
+            outputFileName: "BlazorWebViewFormBase.cs",
+            source: "using System;\n" +
+                "private bool RequiredStartupPropertiesSet => Created && _webview != null;\n" +
+                "private void StartWebViewCoreIfPossible()\n");
+
+        Assert.Contains("protected virtual bool RequiredStartupPropertiesSet =>", winFormsOutput, StringComparison.Ordinal);
+        Assert.Contains("protected virtual void StartWebViewCoreIfPossible()", winFormsOutput, StringComparison.Ordinal);
+
         const string upstreamManager =
             "using System;\n" +
             "namespace Microsoft.AspNetCore.Components.WebView.WebView2\n{\n" +
