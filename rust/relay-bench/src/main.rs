@@ -395,6 +395,7 @@ impl LiveSession {
                 voice_host_key: String::new(),
                 owner_key: String::new(),
                 participant_events: false,
+                local_page_events: false,
                 app_key: app_key.clone(),
             })))
             .map_err(|e| e.to_string())?;

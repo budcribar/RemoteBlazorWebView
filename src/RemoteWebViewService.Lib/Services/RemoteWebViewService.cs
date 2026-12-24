@@ -87,6 +87,7 @@ namespace PeakSWC.RemoteWebView
                 AppKey = request.AppKey,
             };
             state.IPC.ParticipantEvents = request.ParticipantEvents;
+            state.IPC.LocalPageEvents = request.LocalPageEvents;
             // A session an agent started for a signed-in user: only that user is given control (others may watch).
             state.Controllers.Add(agents?.StartedBy(request.Id));
             // A copy restarted while a signed-in remote user had control: control goes back to that user, not to whoever joins first.

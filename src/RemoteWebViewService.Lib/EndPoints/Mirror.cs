@@ -55,7 +55,12 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     // how a remote component's frame loads it. The frame and its mirror render at the same time, so give the app's page a
                     // moment to get there first.
                     if (serviceState.EnableMirrors)
+                    {
+                        // An app that started without its own page (DeferLocalWebView) opens it when it hears that someone is waiting.
+                        if (!HasPrimaryPage(serviceState) && serviceState.IPC.LocalPageEvents)
+                            await serviceState.IPC.WriteToClientAsync(new WebMessageResponse { Response = "localPageNeeded:" }).ConfigureAwait(false);
                         await WaitForPrimaryPageAsync(serviceState, TimeSpan.FromSeconds(10), context.RequestAborted).ConfigureAwait(false);
+                    }
                     if (serviceState.EnableMirrors && HasPrimaryPage(serviceState))
                     {
                         var rfr = context.RequestServices.GetRequiredService<RemoteFileResolver>();

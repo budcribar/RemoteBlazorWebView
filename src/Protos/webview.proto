@@ -41,6 +41,9 @@ message CreateWebViewRequest {
   // A secret only the app knows. When set, the relay takes SendMessage, Shutdown, Ping and RequestClientFileRead for
   // this session only from calls that carry it in the x-app-key header. Empty: older apps; the id alone is trusted.
   string appKey = 12;
+  // The app understands "localPageNeeded:" messages: a browser waits on /mirror, which opens only after the app's own page
+  // has loaded, and an app with DeferLocalWebView has not loaded it yet. Older apps may end the session on unknown commands.
+  bool localPageEvents = 13;
 }
 
 message WebMessageResponse {
