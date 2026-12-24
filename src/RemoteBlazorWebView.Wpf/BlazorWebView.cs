@@ -24,8 +24,16 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
     public class BlazorWebView : BlazorWebViewBase, IBlazorWebView, IVoiceHost
     {
-        public CoreWebView2CookieManager CookieManager  => WebView.CoreWebView2.CookieManager;
+        public BlazorWebView()
+        {
+            IsVisibleChanged += OnIsVisibleChanged;
+        }
+
+        public CoreWebView2CookieManager CookieManager => WebView?.CoreWebView2?.CookieManager!;
         private bool IsRefreshing { get; set; } = false;
+        private bool _deferLocalWebView;
+        private bool _deferredStartQueued;
+        private bool _voicePendingOnInit;
 
         private ILogger<BlazorWebViewBase> Logger => Services.GetService<ILogger<BlazorWebViewBase>>() ?? NullLogger<BlazorWebViewBase>.Instance;
 
@@ -116,6 +124,97 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         /// </summary>
         public AppMessageHandlers AppMessages { get; } = new();
 
+        /// <summary>
+        /// When <see langword="true"/> in remote mode (<see cref="ServerUri"/> set), starts the remote relay session and
+        /// <see cref="AppMessages"/> without creating or initializing the local Edge WebView2 process while the control is
+        /// not visible (for example, a tray or <c>--no-window</c> startup where <c>Window.Show()</c> has not been called).
+        /// Local WebView2 initializes automatically when the control becomes visible (replaying any queued
+        /// <see cref="NavigateToUrl"/> or <see cref="NavigateToString"/> call), or on demand via
+        /// <see cref="EnsureLocalWebViewAsync"/>. Ignored in local mode (<see cref="ServerUri"/> is <see langword="null"/>).
+        /// </summary>
+        public bool DeferLocalWebView
+        {
+            get => _deferLocalWebView;
+            set
+            {
+                if (_deferLocalWebView == value) return;
+                _deferLocalWebView = value;
+                if (!value && WebViewManager is { IsLocalWebViewDeferred: true })
+                {
+                    _ = EnsureLocalWebViewAsync();
+                }
+            }
+        }
+
+        /// <summary>True when the remote session is running with local WebView2 initialization still deferred.</summary>
+        public bool IsLocalWebViewDeferred => WebViewManager?.IsLocalWebViewDeferred ?? _deferLocalWebView;
+
+        /// <summary>True once the local WebView2 has finished initializing.</summary>
+        public bool IsLocalWebViewInitialized => WebViewManager?.IsLocalWebViewInitialized ?? false;
+
+        /// <summary>
+        /// Initializes the local WebView2 on demand after starting with <see cref="DeferLocalWebView"/> enabled, replaying
+        /// any pending <see cref="NavigateToUrl"/> or <see cref="NavigateToString"/> call once ready.
+        /// </summary>
+        public Task<bool> EnsureLocalWebViewAsync()
+        {
+            _deferLocalWebView = false;
+            if (WebViewManager is not null)
+            {
+                return WebViewManager.EnsureLocalWebViewAsync(WebView);
+            }
+            if (RequiredStartupPropertiesSet)
+            {
+                base.StartWebViewCoreIfPossible();
+                if (WebViewManager is not null)
+                {
+                    return WebViewManager.EnsureLocalWebViewAsync(WebView);
+                }
+            }
+            return Task.FromResult(false);
+        }
+
+        private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (e.NewValue is true && _deferLocalWebView && ServerUri != null)
+            {
+                _ = EnsureLocalWebViewAsync();
+            }
+        }
+
+        public override void OnApplyTemplate()
+        {
+            base.OnApplyTemplate();
+            if (_deferLocalWebView && IsVisible && ServerUri != null)
+            {
+                _ = EnsureLocalWebViewAsync();
+            }
+        }
+
+        protected override bool RequiredStartupPropertiesSet =>
+            ((_deferLocalWebView && ServerUri != null) || WebView != null) &&
+            HostPage != null &&
+            Services != null;
+
+        protected override void StartWebViewCoreIfPossible()
+        {
+            if (_deferLocalWebView && ServerUri != null && WebView == null && RequiredStartupPropertiesSet && WebViewManager == null)
+            {
+                if (_deferredStartQueued) return;
+                _deferredStartQueued = true;
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+                {
+                    _deferredStartQueued = false;
+                    if (!IsDisposed && WebViewManager == null)
+                    {
+                        base.StartWebViewCoreIfPossible();
+                    }
+                }));
+                return;
+            }
+            base.StartWebViewCoreIfPossible();
+        }
+
         public bool EnableMirrors
         {
             get => (bool)GetValue(EnableMirrorsProperty);
@@ -194,13 +293,25 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
             var initialized = blazorWebViewInitialized;
             blazorWebViewInitialized = args =>
             {
-                AcceptTrustedServerCertificates(webview.CoreWebView2);
+                AcceptTrustedServerCertificates(args.WebView?.CoreWebView2);
+                if (_voicePendingOnInit && ((IVoiceHost)this).VoiceHostKey is { Length: > 0 } key && ServerUri is Uri server && args.WebView?.CoreWebView2 is not null)
+                {
+                    _voicePendingOnInit = false;
+                    try
+                    {
+                        StartInSurfaceVoice(server, key);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogWarning(ex, "Unable to start in-surface voice");
+                    }
+                }
                 initialized(args);
             };
             if (ServerUri == null)
                 return new WebView2WebViewManager(webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized,logger);
             else
-                return new RemoteWebView2Manager(this,webview, services, dispatcher, fileProvider,store, hostPageRelativePath, hostPagePathWithinFileProvider,externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized, logger);
+                return new RemoteWebView2Manager(this, webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized, logger, deferWebViewInit: _deferLocalWebView);
         }
 
         /// <summary>
@@ -275,16 +386,22 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
         {
             Dispatcher.Invoke(() =>
             {
-                if (((IVoiceHost)this).VoiceHostKey is { Length: > 0 } key && ServerUri is Uri server &&
-                    WebView.CoreWebView2 is not null)
+                if (((IVoiceHost)this).VoiceHostKey is { Length: > 0 } key && ServerUri is Uri server)
                 {
-                    try
+                    if (WebView?.CoreWebView2 is not null)
                     {
-                        StartInSurfaceVoice(server, key);
+                        try
+                        {
+                            StartInSurfaceVoice(server, key);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogWarning(ex, "Unable to start in-surface voice");
+                        }
                     }
-                    catch (Exception ex)
+                    else if (_deferLocalWebView)
                     {
-                        Logger.LogWarning(ex, "Unable to start in-surface voice");
+                        _voicePendingOnInit = true;
                     }
                 }
                 Connected?.Invoke(this, args);
@@ -318,6 +435,25 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
         /// <summary>Someone joined or left the shared session, or control moved. Needs relay 10.0.15 or later.</summary>
         public event EventHandler<ParticipantsChangedEventArgs>? ParticipantsChanged;
+
+        public void FireLocalPageNeeded()
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (!IsLocalWebViewDeferred) return;
+                LocalPageNeeded?.Invoke(this, EventArgs.Empty);
+                _ = EnsureLocalWebViewAsync();
+            });
+        }
+
+        /// <summary>
+        /// Raised while <see cref="DeferLocalWebView"/> is holding back the local WebView2 and a remote browser asks to see the
+        /// session, which it can do only once this app's own page has loaded. May be raised again while the browser waits.
+        /// The control then
+        /// starts WebView2 as soon as it is in a shown window, so an app that never showed its window must show it here (it can be
+        /// off-screen, and hidden again after BlazorWebViewInitialized).
+        /// </summary>
+        public event EventHandler? LocalPageNeeded;
 
         public event EventHandler<ConnectedEventArgs>? Connected;
         public event EventHandler<DisconnectedEventArgs>? Disconnected;

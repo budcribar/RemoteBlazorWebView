@@ -62,8 +62,17 @@ namespace PeakSWC.RemoteBlazorWebView
 
 		internal static readonly Uri AppOriginUri = new(AppOrigin);
 		private readonly ILogger _logger;
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+		private WebView2Control? _webview;
+		private Task<bool>? _webviewReadyTask;
+		private TaskCompletionSource<bool>? _deferredReadyTcs;
+		private bool _localWebViewRequested;
+		private Uri? _pendingUrl;
+		private string? _pendingHtml;
+#else
 		private readonly WebView2Control _webview;
 		private readonly Task<bool> _webviewReadyTask;
+#endif
 		private readonly string _contentRootRelativeToAppRoot;
 		volatile bool _isDisposing;
 		private int _navigationVersion;
@@ -90,7 +99,7 @@ namespace PeakSWC.RemoteBlazorWebView
 		/// <param name="blazorWebViewInitialized">Callback invoked after the webview is initialized.</param>
 		/// <param name="logger">Logger to send log messages to.</param>
 		internal WebView2WebViewManager(
-			WebView2Control webview,
+			WebView2Control? webview,
 			IServiceProvider services,
 			Dispatcher dispatcher,
 			IFileProvider fileProvider,
@@ -100,11 +109,15 @@ namespace PeakSWC.RemoteBlazorWebView
 			Action<UrlLoadingEventArgs> urlLoading,
 			Action<BlazorWebViewInitializingEventArgs> blazorWebViewInitializing,
 			Action<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized,
-			ILogger logger)
+			ILogger logger,
+			bool deferWebViewInit = false)
 			: base(services, dispatcher, AppOriginUri, fileProvider, jsComponents, hostPagePathWithinFileProvider)
 
 		{
-			ArgumentNullException.ThrowIfNull(webview);
+			if (!deferWebViewInit)
+			{
+				ArgumentNullException.ThrowIfNull(webview);
+			}
 
 #if WEBVIEW2_WINFORMS
 			if (services.GetService<WindowsFormsBlazorMarkerService>() is null)
@@ -133,7 +146,138 @@ namespace PeakSWC.RemoteBlazorWebView
 			// Unfortunately the CoreWebView2 can only be instantiated asynchronously.
 			// We want the external API to behave as if initalization is synchronous,
 			// so keep track of a task we can await during LoadUri.
-			_webviewReadyTask = TryInitializeWebView2();
+			// When deferWebViewInit is true (e.g. a remote headless/--no-window session), skip launching
+			// the local Edge WebView2 process until EnsureLocalWebViewAsync() is called.
+			if (!deferWebViewInit)
+			{
+				_localWebViewRequested = true;
+				_webviewReadyTask = TryInitializeWebView2();
+			}
+		}
+
+		/// <summary>True when local WebView2 initialization has not been started yet (deferred).</summary>
+		public bool IsLocalWebViewDeferred => _webviewReadyTask is null;
+
+		/// <summary>True once the local WebView2 has finished initializing.</summary>
+		public bool IsLocalWebViewInitialized => _webviewReadyTask is { IsCompletedSuccessfully: true, Result: true };
+
+		/// <summary>
+		/// Attaches the local <see cref="WebView2Control"/> once the control template is applied. If
+		/// <see cref="EnsureLocalWebViewAsync"/> was already requested while the window was hidden, starts WebView2 initialization immediately.
+		/// </summary>
+		internal void AttachLocalWebView(WebView2Control webview)
+		{
+			ArgumentNullException.ThrowIfNull(webview);
+			if (_webview is null)
+			{
+				_webview = webview;
+			}
+			if (_localWebViewRequested && _webviewReadyTask is null && !_isDisposing)
+			{
+				StartDeferredWebView2OnUiThread();
+			}
+		}
+
+		/// <summary>
+		/// Initializes the local WebView2 on demand when it was deferred at startup, and replays the most recent
+		/// <see cref="NavigateToUrl"/> or <see cref="NavigateToString"/> call once ready. If the control has not been
+		/// attached to a visual tree yet, the returned task completes once the window is shown and WebView2 finishes initializing.
+		/// </summary>
+		public Task<bool> EnsureLocalWebViewAsync(WebView2Control? webview = null)
+		{
+			if (_isDisposing)
+			{
+				return Task.FromResult(false);
+			}
+
+			var ready = _webviewReadyTask;
+			if (ready is not null)
+			{
+				return ready;
+			}
+
+			var tcs = _deferredReadyTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+			_ = Dispatcher.InvokeAsync(() =>
+			{
+				if (_isDisposing)
+				{
+					tcs.TrySetResult(false);
+					return;
+				}
+				if (webview is not null && _webview is null)
+				{
+					_webview = webview;
+				}
+				_localWebViewRequested = true;
+				if (_webviewReadyTask is not null)
+				{
+					LinkDeferredReadyTask(_webviewReadyTask, tcs);
+					return;
+				}
+				if (_webview is not null)
+				{
+					StartDeferredWebView2OnUiThread();
+				}
+			}).ObserveExceptionsAsync(_logger);
+
+			return tcs.Task;
+		}
+
+		private void StartDeferredWebView2OnUiThread()
+		{
+			if (_webviewReadyTask is not null || _webview is null || _isDisposing)
+			{
+				return;
+			}
+			var task = InitializeDeferredWebView2Async();
+			_webviewReadyTask = task;
+			if (_deferredReadyTcs is { } tcs)
+			{
+				LinkDeferredReadyTask(task, tcs);
+			}
+		}
+
+		private static void LinkDeferredReadyTask(Task<bool> source, TaskCompletionSource<bool> target)
+		{
+			_ = source.ContinueWith(
+				static (t, state) =>
+				{
+					var dest = (TaskCompletionSource<bool>)state!;
+					if (t.IsCanceled) dest.TrySetCanceled();
+					else if (t.IsFaulted) dest.TrySetException(t.Exception!.InnerExceptions);
+					else dest.TrySetResult(t.Result);
+				},
+				target,
+				TaskScheduler.Default);
+		}
+
+		private async Task<bool> InitializeDeferredWebView2Async()
+		{
+			var versionAtStart = System.Threading.Volatile.Read(ref _navigationVersion);
+			var pendingUrl = _pendingUrl;
+			var pendingHtml = _pendingHtml;
+			_pendingUrl = null;
+			_pendingHtml = null;
+			var ok = await TryInitializeWebView2().ConfigureAwait(true);
+			if (!ok || _isDisposing || _webview is null)
+			{
+				return ok;
+			}
+			// If a newer NavigateToUrl / NavigateToString ran while WebView2 was initializing,
+			// that call is already awaiting _webviewReadyTask and will apply itself.
+			if (System.Threading.Volatile.Read(ref _navigationVersion) != versionAtStart)
+			{
+				return true;
+			}
+			if (pendingUrl is not null)
+			{
+				_webview.CoreWebView2.Navigate(pendingUrl.AbsoluteUri);
+			}
+			else if (pendingHtml is not null)
+			{
+				_webview.NavigateToString(pendingHtml);
+			}
+			return true;
 		}
 #elif WEBVIEW2_MAUI
 		private protected CoreWebView2Environment? _coreWebView2Environment;
@@ -190,9 +334,14 @@ namespace PeakSWC.RemoteBlazorWebView
 		{
 			_ = Dispatcher.InvokeAsync(async () =>
 			{
-				var isWebviewInitialized = await _webviewReadyTask;
+				var readyTask = _webviewReadyTask;
+				if (readyTask is null)
+				{
+					return;
+				}
+				var isWebviewInitialized = await readyTask;
 
-				if (isWebviewInitialized)
+				if (isWebviewInitialized && _webview is not null)
 				{
 					_logger.NavigatingToUri(absoluteUri);
 					_webview.Source = absoluteUri;
@@ -206,8 +355,27 @@ namespace PeakSWC.RemoteBlazorWebView
             var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+                var readyTask = _webviewReadyTask;
+                if (readyTask is null)
+                {
+                    if (System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    {
+                        _pendingHtml = htmlContent;
+                        _pendingUrl = null;
+                    }
+                    return;
+                }
+                if (await readyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version && _webview is not null)
+                {
+                    _pendingHtml = null;
+                    _pendingUrl = null;
+                    _webview.NavigateToString(htmlContent);
+                }
+#else
                 if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.NavigateToString(htmlContent);
+#endif
             });
         }
         /// <summary>Loads a URL in this control's WebView once it is initialized (CoreWebView2 is null until then).</summary>
@@ -216,8 +384,27 @@ namespace PeakSWC.RemoteBlazorWebView
             var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+                var readyTask = _webviewReadyTask;
+                if (readyTask is null)
+                {
+                    if (System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    {
+                        _pendingUrl = url;
+                        _pendingHtml = null;
+                    }
+                    return;
+                }
+                if (await readyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version && _webview is not null)
+                {
+                    _pendingUrl = null;
+                    _pendingHtml = null;
+                    _webview.CoreWebView2.Navigate(url.AbsoluteUri);
+                }
+#else
                 if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.CoreWebView2.Navigate(url.AbsoluteUri);
+#endif
             });
         }
         protected override void SendMessage(string message)
@@ -228,8 +415,8 @@ namespace PeakSWC.RemoteBlazorWebView
 				return;
 			}
 
-			// CoreWebView2 is null until WebView2 initialization completes
-			var coreWebView = _webview.CoreWebView2;
+			// CoreWebView2 is null until WebView2 initialization completes (or while local WebView2 is deferred)
+			var coreWebView = _webview?.CoreWebView2;
 			if (coreWebView is null)
 			{
 				return;
@@ -257,6 +444,9 @@ namespace PeakSWC.RemoteBlazorWebView
 		internal void MarkAsDisposing()
 		{
 			_isDisposing = true;
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+			_deferredReadyTcs?.TrySetResult(false);
+#endif
 		}
 
 		private async Task<bool> TryInitializeWebView2()

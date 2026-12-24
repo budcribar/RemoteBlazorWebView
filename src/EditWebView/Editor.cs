@@ -72,8 +72,27 @@ namespace EditWebView
             var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+                var readyTask = _webviewReadyTask;
+                if (readyTask is null)
+                {
+                    if (System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    {
+                        _pendingHtml = htmlContent;
+                        _pendingUrl = null;
+                    }
+                    return;
+                }
+                if (await readyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version && _webview is not null)
+                {
+                    _pendingHtml = null;
+                    _pendingUrl = null;
+                    _webview.NavigateToString(htmlContent);
+                }
+#else
                 if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.NavigateToString(htmlContent);
+#endif
             });
         }
         /// <summary>Loads a URL in this control's WebView once it is initialized (CoreWebView2 is null until then).</summary>
@@ -82,8 +101,27 @@ namespace EditWebView
             var version = System.Threading.Interlocked.Increment(ref _navigationVersion);
             _ = Dispatcher.InvokeAsync(async () =>
             {
+#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF
+                var readyTask = _webviewReadyTask;
+                if (readyTask is null)
+                {
+                    if (System.Threading.Volatile.Read(ref _navigationVersion) == version)
+                    {
+                        _pendingUrl = url;
+                        _pendingHtml = null;
+                    }
+                    return;
+                }
+                if (await readyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version && _webview is not null)
+                {
+                    _pendingUrl = null;
+                    _pendingHtml = null;
+                    _webview.CoreWebView2.Navigate(url.AbsoluteUri);
+                }
+#else
                 if (await _webviewReadyTask && System.Threading.Volatile.Read(ref _navigationVersion) == version)
                     _webview.CoreWebView2.Navigate(url.AbsoluteUri);
+#endif
             });
         }";
 
@@ -99,6 +137,189 @@ namespace EditWebView
             ReplaceFirst("#elif WEBVIEW2_MAUI", "using Microsoft.AspNetCore.Components.WebView;\nusing Microsoft.AspNetCore.Components;\n#elif WEBVIEW2_MAUI");
 
             AddBrowserArgumentsFromEnvironment();
+            AddDeferredLocalWebViewSupport();
+        }
+
+        /// <summary>
+        /// Supports opt-in deferred local WebView2 initialization (DeferLocalWebView) for headless/--no-window remote sessions:
+        /// keeps _webview/_webviewReadyTask nullable until EnsureLocalWebViewAsync() + AttachLocalWebView() run.
+        /// </summary>
+        private void AddDeferredLocalWebViewSupport()
+        {
+            Patch(
+                "\t\tprivate readonly WebView2Control _webview;\n\t\tprivate readonly Task<bool> _webviewReadyTask;",
+                "#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF\n" +
+                "\t\tprivate WebView2Control? _webview;\n" +
+                "\t\tprivate Task<bool>? _webviewReadyTask;\n" +
+                "\t\tprivate TaskCompletionSource<bool>? _deferredReadyTcs;\n" +
+                "\t\tprivate bool _localWebViewRequested;\n" +
+                "\t\tprivate Uri? _pendingUrl;\n" +
+                "\t\tprivate string? _pendingHtml;\n" +
+                "#else\n" +
+                "\t\tprivate readonly WebView2Control _webview;\n" +
+                "\t\tprivate readonly Task<bool> _webviewReadyTask;\n" +
+                "#endif",
+                "deferred local WebView2 fields");
+
+            PatchFirst(
+                "\t\tinternal WebView2WebViewManager(\n\t\t\tWebView2Control webview,",
+                "\t\tinternal WebView2WebViewManager(\n\t\t\tWebView2Control? webview,",
+                "nullable webview ctor parameter for deferred init");
+
+            PatchFirst(
+                "\t\t\tAction<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized,\n\t\t\tILogger logger)",
+                "\t\t\tAction<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized,\n\t\t\tILogger logger,\n\t\t\tbool deferWebViewInit = false)",
+                "deferWebViewInit ctor parameter");
+
+            PatchFirst(
+                "\t\t\tArgumentNullException.ThrowIfNull(webview);",
+                "\t\t\tif (!deferWebViewInit)\n\t\t\t{\n\t\t\t\tArgumentNullException.ThrowIfNull(webview);\n\t\t\t}",
+                "deferWebViewInit null guard");
+
+            const string deferredMethods =
+                "\t\t\t// When deferWebViewInit is true (e.g. a remote headless/--no-window session), skip launching\n" +
+                "\t\t\t// the local Edge WebView2 process until EnsureLocalWebViewAsync() is called.\n" +
+                "\t\t\tif (!deferWebViewInit)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\t_localWebViewRequested = true;\n" +
+                "\t\t\t\t_webviewReadyTask = TryInitializeWebView2();\n" +
+                "\t\t\t}\n" +
+                "\t\t}\n\n" +
+                "\t\t/// <summary>True when local WebView2 initialization has not been started yet (deferred).</summary>\n" +
+                "\t\tpublic bool IsLocalWebViewDeferred => _webviewReadyTask is null;\n\n" +
+                "\t\t/// <summary>True once the local WebView2 has finished initializing.</summary>\n" +
+                "\t\tpublic bool IsLocalWebViewInitialized => _webviewReadyTask is { IsCompletedSuccessfully: true, Result: true };\n\n" +
+                "\t\t/// <summary>\n" +
+                "\t\t/// Attaches the local <see cref=\"WebView2Control\"/> once the control template is applied. If\n" +
+                "\t\t/// <see cref=\"EnsureLocalWebViewAsync\"/> was already requested while the window was hidden, starts WebView2 initialization immediately.\n" +
+                "\t\t/// </summary>\n" +
+                "\t\tinternal void AttachLocalWebView(WebView2Control webview)\n" +
+                "\t\t{\n" +
+                "\t\t\tArgumentNullException.ThrowIfNull(webview);\n" +
+                "\t\t\tif (_webview is null)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\t_webview = webview;\n" +
+                "\t\t\t}\n" +
+                "\t\t\tif (_localWebViewRequested && _webviewReadyTask is null && !_isDisposing)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\tStartDeferredWebView2OnUiThread();\n" +
+                "\t\t\t}\n" +
+                "\t\t}\n\n" +
+                "\t\t/// <summary>\n" +
+                "\t\t/// Initializes the local WebView2 on demand when it was deferred at startup, and replays the most recent\n" +
+                "\t\t/// <see cref=\"NavigateToUrl\"/> or <see cref=\"NavigateToString\"/> call once ready. If the control has not been\n" +
+                "\t\t/// attached to a visual tree yet, the returned task completes once the window is shown and WebView2 finishes initializing.\n" +
+                "\t\t/// </summary>\n" +
+                "\t\tpublic Task<bool> EnsureLocalWebViewAsync(WebView2Control? webview = null)\n" +
+                "\t\t{\n" +
+                "\t\t\tif (_isDisposing)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\treturn Task.FromResult(false);\n" +
+                "\t\t\t}\n\n" +
+                "\t\t\tvar ready = _webviewReadyTask;\n" +
+                "\t\t\tif (ready is not null)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\treturn ready;\n" +
+                "\t\t\t}\n\n" +
+                "\t\t\tvar tcs = _deferredReadyTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);\n" +
+                "\t\t\t_ = Dispatcher.InvokeAsync(() =>\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\tif (_isDisposing)\n" +
+                "\t\t\t\t{\n" +
+                "\t\t\t\t\ttcs.TrySetResult(false);\n" +
+                "\t\t\t\t\treturn;\n" +
+                "\t\t\t\t}\n" +
+                "\t\t\t\tif (webview is not null && _webview is null)\n" +
+                "\t\t\t\t{\n" +
+                "\t\t\t\t\t_webview = webview;\n" +
+                "\t\t\t\t}\n" +
+                "\t\t\t\t_localWebViewRequested = true;\n" +
+                "\t\t\t\tif (_webviewReadyTask is not null)\n" +
+                "\t\t\t\t{\n" +
+                "\t\t\t\t\tLinkDeferredReadyTask(_webviewReadyTask, tcs);\n" +
+                "\t\t\t\t\treturn;\n" +
+                "\t\t\t\t}\n" +
+                "\t\t\t\tif (_webview is not null)\n" +
+                "\t\t\t\t{\n" +
+                "\t\t\t\t\tStartDeferredWebView2OnUiThread();\n" +
+                "\t\t\t\t}\n" +
+                "\t\t\t}).ObserveExceptionsAsync(_logger);\n\n" +
+                "\t\t\treturn tcs.Task;\n" +
+                "\t\t}\n\n" +
+                "\t\tprivate void StartDeferredWebView2OnUiThread()\n" +
+                "\t\t{\n" +
+                "\t\t\tif (_webviewReadyTask is not null || _webview is null || _isDisposing)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\treturn;\n" +
+                "\t\t\t}\n" +
+                "\t\t\tvar task = InitializeDeferredWebView2Async();\n" +
+                "\t\t\t_webviewReadyTask = task;\n" +
+                "\t\t\tif (_deferredReadyTcs is { } tcs)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\tLinkDeferredReadyTask(task, tcs);\n" +
+                "\t\t\t}\n" +
+                "\t\t}\n\n" +
+                "\t\tprivate static void LinkDeferredReadyTask(Task<bool> source, TaskCompletionSource<bool> target)\n" +
+                "\t\t{\n" +
+                "\t\t\t_ = source.ContinueWith(\n" +
+                "\t\t\t\tstatic (t, state) =>\n" +
+                "\t\t\t\t{\n" +
+                "\t\t\t\t\tvar dest = (TaskCompletionSource<bool>)state!;\n" +
+                "\t\t\t\t\tif (t.IsCanceled) dest.TrySetCanceled();\n" +
+                "\t\t\t\t\telse if (t.IsFaulted) dest.TrySetException(t.Exception!.InnerExceptions);\n" +
+                "\t\t\t\t\telse dest.TrySetResult(t.Result);\n" +
+                "\t\t\t\t},\n" +
+                "\t\t\t\ttarget,\n" +
+                "\t\t\t\tTaskScheduler.Default);\n" +
+                "\t\t}\n\n" +
+                "\t\tprivate async Task<bool> InitializeDeferredWebView2Async()\n" +
+                "\t\t{\n" +
+                "\t\t\tvar versionAtStart = System.Threading.Volatile.Read(ref _navigationVersion);\n" +
+                "\t\t\tvar pendingUrl = _pendingUrl;\n" +
+                "\t\t\tvar pendingHtml = _pendingHtml;\n" +
+                "\t\t\t_pendingUrl = null;\n" +
+                "\t\t\t_pendingHtml = null;\n" +
+                "\t\t\tvar ok = await TryInitializeWebView2().ConfigureAwait(true);\n" +
+                "\t\t\tif (!ok || _isDisposing || _webview is null)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\treturn ok;\n" +
+                "\t\t\t}\n" +
+                "\t\t\t// If a newer NavigateToUrl / NavigateToString ran while WebView2 was initializing,\n" +
+                "\t\t\t// that call is already awaiting _webviewReadyTask and will apply itself.\n" +
+                "\t\t\tif (System.Threading.Volatile.Read(ref _navigationVersion) != versionAtStart)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\treturn true;\n" +
+                "\t\t\t}\n" +
+                "\t\t\tif (pendingUrl is not null)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\t_webview.CoreWebView2.Navigate(pendingUrl.AbsoluteUri);\n" +
+                "\t\t\t}\n" +
+                "\t\t\telse if (pendingHtml is not null)\n" +
+                "\t\t\t{\n" +
+                "\t\t\t\t_webview.NavigateToString(pendingHtml);\n" +
+                "\t\t\t}\n" +
+                "\t\t\treturn true;\n" +
+                "\t\t}";
+
+            PatchFirst(
+                "\t\t\t_webviewReadyTask = TryInitializeWebView2();\n\t\t}",
+                deferredMethods,
+                "deferred local WebView2 initialization methods");
+
+            Patch(
+                "\t\t\t\tvar isWebviewInitialized = await _webviewReadyTask;\n\n\t\t\t\tif (isWebviewInitialized)",
+                "\t\t\t\tvar readyTask = _webviewReadyTask;\n\t\t\t\tif (readyTask is null)\n\t\t\t\t{\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t\tvar isWebviewInitialized = await readyTask;\n\n\t\t\t\tif (isWebviewInitialized && _webview is not null)",
+                "null-safe NavigateCore while deferred");
+
+            Patch(
+                "\t\t\tvar coreWebView = _webview.CoreWebView2;",
+                "\t\t\tvar coreWebView = _webview?.CoreWebView2;",
+                "null-safe SendMessage while deferred");
+
+            Patch(
+                "\t\tinternal void MarkAsDisposing()\n\t\t{\n\t\t\t_isDisposing = true;\n\t\t}",
+                "\t\tinternal void MarkAsDisposing()\n\t\t{\n\t\t\t_isDisposing = true;\n#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF\n\t\t\t_deferredReadyTcs?.TrySetResult(false);\n#endif\n\t\t}",
+                "complete deferred readiness TCS on dispose");
         }
 
         /// <summary>
@@ -251,6 +472,12 @@ namespace EditWebView
             Replace(
                 "if (GetTemplateChild(WebViewTemplateChildName) is not IWebView2 webView)\n\t\t\t\t{\n\t\t\t\t\tthrow new InvalidOperationException($\"Template child '{WebViewTemplateChildName}' was not found or does not implement {nameof(IWebView2)}. Ensure the control template contains a WebView2 or WebView2CompositionControl element named '{WebViewTemplateChildName}'.\");\n\t\t\t\t}\n\t\t\t\t_webview = webView;",
                 "if (GetTemplateChild(WebViewTemplateChildName) is not IWebView2 webView)\n\t\t\t\t{\n\t\t\t\t\tthrow new InvalidOperationException($\"Template child '{WebViewTemplateChildName}' was not found or does not implement {nameof(IWebView2)}. Ensure the control template contains a WebView2 or WebView2CompositionControl element named '{WebViewTemplateChildName}'.\");\n\t\t\t\t}\n\t\t\t\twebView.AllowExternalDrop = false;\n\t\t\t\t_webview = webView;");
+            if (_fileName == BlazorWebViewBaseFile)
+            {
+                Replace(
+                    "\t\t\t\t_webview = webView;\n\t\t\t\tStartWebViewCoreIfPossible();",
+                    "\t\t\t\t_webview = webView;\n\t\t\t\tif (_webviewManager != null)\n\t\t\t\t{\n\t\t\t\t\t_webviewManager.AttachLocalWebView(webView);\n\t\t\t\t}\n\t\t\t\telse\n\t\t\t\t{\n\t\t\t\t\tStartWebViewCoreIfPossible();\n\t\t\t\t}");
+            }
 
             Replace("public WebView2Control WebView => _webview;",
                 "public WebView2Control WebView => _webview;\n        [Browsable(false)]\n        public WebView2WebViewManager WebViewManager => _webviewManager;");
@@ -267,7 +494,7 @@ namespace EditWebView
 		{{
 			return new WebView2WebViewManager(webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting,blazorWebViewInitializing,blazorWebViewInitialized,logger);
 		}}
-		protected void StartWebViewCoreIfPossible()");
+		protected virtual void StartWebViewCoreIfPossible()");
 
             Replace("BlazorWebView", Path.GetFileNameWithoutExtension(_fileName));
 
@@ -279,7 +506,11 @@ namespace EditWebView
 
             Replace("public string HostPage", "public virtual string? HostPage");
             Replace("public string? HostPage", "public virtual string? HostPage");
-            Replace("private bool RequiredStartupPropertiesSet =>", "protected bool RequiredStartupPropertiesSet =>");
+            Replace("private bool RequiredStartupPropertiesSet =>", "protected virtual bool RequiredStartupPropertiesSet =>");
+            if (_fileName == BlazorWebViewBaseFile)
+            {
+                Replace("private bool _isDisposed;", "private bool _isDisposed;\n\t\tprotected bool IsDisposed => _isDisposed;");
+            }
         }
 
         private void ReplaceNamespaces()
@@ -344,6 +575,18 @@ namespace EditWebView
             }
 
             Replace(upstream, ours);
+            ChangeReport.Patches.Add((_fileName, $"applied, {what}", false));
+        }
+
+        private void PatchFirst(string upstream, string ours, string what)
+        {
+            if (Count(upstream) == 0)
+            {
+                ChangeReport.Patches.Add((_fileName, $"NOT APPLIED, {what}: upstream no longer has the text it replaces", true));
+                return;
+            }
+
+            ReplaceFirst(upstream, ours);
             ChangeReport.Patches.Add((_fileName, $"applied, {what}", false));
         }
 

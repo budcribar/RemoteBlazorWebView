@@ -70,6 +70,89 @@ public class AllowExternalDropTests
         Assert.DoesNotContain("new PropertyMetadata(true, OnUseCompositionControlPropertyChanged)", output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Editor_preserves_lazy_local_webview_hooks_for_wpf_and_webview2_manager()
+    {
+        var wpfOutput = RunEditor(
+            inputRelativeDirectory: "",
+            inputFileName: "BlazorWebView.cs",
+            outputFileName: "BlazorWebViewBase.cs",
+            source: "using System;\n" +
+                "private bool _isDisposed;\n" +
+                "private bool RequiredStartupPropertiesSet => _webview != null;\n" +
+                WpfTemplateChild.Replace("\r\n", "\n") + "\n\t\t\t\tStartWebViewCoreIfPossible();\n" +
+                "private void StartWebViewCoreIfPossible()\n");
+
+        Assert.Contains("protected virtual bool RequiredStartupPropertiesSet =>", wpfOutput, StringComparison.Ordinal);
+        Assert.Contains("protected virtual void StartWebViewCoreIfPossible()", wpfOutput, StringComparison.Ordinal);
+        Assert.Contains("protected bool IsDisposed => _isDisposed;", wpfOutput, StringComparison.Ordinal);
+        Assert.Contains("_webviewManager.AttachLocalWebView(webView);", wpfOutput, StringComparison.Ordinal);
+
+        var winFormsOutput = RunEditor(
+            inputRelativeDirectory: "WindowsForms",
+            inputFileName: "BlazorWebView.cs",
+            outputFileName: "BlazorWebViewFormBase.cs",
+            source: "using System;\n" +
+                "private bool RequiredStartupPropertiesSet => Created && _webview != null;\n" +
+                "private void StartWebViewCoreIfPossible()\n");
+
+        Assert.Contains("protected virtual bool RequiredStartupPropertiesSet =>", winFormsOutput, StringComparison.Ordinal);
+        Assert.Contains("protected virtual void StartWebViewCoreIfPossible()", winFormsOutput, StringComparison.Ordinal);
+
+        const string upstreamManager =
+            "using System;\n" +
+            "namespace Microsoft.AspNetCore.Components.WebView.WebView2\n{\n" +
+            "\tinternal class WebView2WebViewManager\n\t{\n" +
+            "\t\tprivate readonly WebView2Control _webview;\n" +
+            "\t\tprivate readonly Task<bool> _webviewReadyTask;\n" +
+            "\t\tvolatile bool _isDisposing;\n" +
+            "#if WEBVIEW2_WINFORMS || WEBVIEW2_WPF\n" +
+            "\t\tinternal WebView2WebViewManager(\n" +
+            "\t\t\tWebView2Control webview,\n" +
+            "\t\t\tAction<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized,\n" +
+            "\t\t\tILogger logger)\n" +
+            "\t\t{\n" +
+            "\t\t\tArgumentNullException.ThrowIfNull(webview);\n" +
+            "\t\t\t_webviewReadyTask = TryInitializeWebView2();\n" +
+            "\t\t}\n" +
+            "#elif WEBVIEW2_MAUI\n" +
+            "\t\tinternal WebView2WebViewManager(WebView2Control webview)\n" +
+            "\t\t{\n" +
+            "\t\t\tArgumentNullException.ThrowIfNull(webview);\n" +
+            "\t\t\t_webviewReadyTask = TryInitializeWebView2();\n" +
+            "\t\t}\n" +
+            "#endif\n" +
+            "\t\tprotected override void NavigateCore(Uri absoluteUri)\n\t\t{\n" +
+            "\t\t\t\tvar isWebviewInitialized = await _webviewReadyTask;\n\n" +
+            "\t\t\t\tif (isWebviewInitialized)\n\t\t\t\t{\n\t\t\t\t}\n" +
+            "\t\t}\n" +
+            "\t\tprotected override void SendMessage(string message)\n\t\t{\n" +
+            "\t\t\tvar coreWebView = _webview.CoreWebView2;\n" +
+            "\t\t}\n" +
+            "\t\tinternal void MarkAsDisposing()\n\t\t{\n\t\t\t_isDisposing = true;\n\t\t}\n" +
+            "\t}\n}\n";
+
+        ChangeReport.Patches.Clear();
+        var mgrOutput = RunEditor(
+            inputRelativeDirectory: "SharedSource",
+            inputFileName: "WebView2WebViewManager.cs",
+            outputFileName: "WebView2WebViewManager.cs",
+            source: upstreamManager);
+
+        Assert.Contains("bool deferWebViewInit = false", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("public Task<bool> EnsureLocalWebViewAsync(WebView2Control? webview = null)", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("internal void AttachLocalWebView(WebView2Control webview)", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("_pendingUrl = url;", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("_pendingHtml = htmlContent;", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("var coreWebView = _webview?.CoreWebView2;", mgrOutput, StringComparison.Ordinal);
+        Assert.Contains("_deferredReadyTcs?.TrySetResult(false);", mgrOutput, StringComparison.Ordinal);
+        // MAUI constructor must remain untouched.
+        var mauiIdx = mgrOutput.IndexOf("#elif WEBVIEW2_MAUI", StringComparison.Ordinal);
+        Assert.True(mauiIdx > 0);
+        Assert.DoesNotContain("deferWebViewInit", mgrOutput[mauiIdx..], StringComparison.Ordinal);
+        Assert.DoesNotContain(ChangeReport.Patches, p => p.Problem && !p.Result.Contains("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", StringComparison.Ordinal));
+    }
+
     private static string RunEditor(string inputRelativeDirectory, string inputFileName, string outputFileName, string source)
     {
         var root = Path.Combine(Path.GetTempPath(), "editwebview-allow-drop", Guid.NewGuid().ToString("n"));

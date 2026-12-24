@@ -17,6 +17,11 @@ namespace PeakSWC.RemoteWebView
         public void FireReadyToConnect(ReadyToConnectEventArgs args);
         /// <summary>Raises ParticipantsChanged on the control. The default does nothing (controls without the event).</summary>
         public void FireParticipantsChanged(ParticipantsChangedEventArgs args) { }
+        /// <summary>
+        /// A remote browser is waiting for the app's own page, which a control with a deferred local WebView has not loaded yet.
+        /// The default does nothing (controls that never defer it).
+        /// </summary>
+        public void FireLocalPageNeeded() { }
         public Uri? ServerUri { get; set; }
         public string Group { get; set; }
         public Guid Id { get; set; }

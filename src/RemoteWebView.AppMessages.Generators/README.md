@@ -64,7 +64,9 @@ var reply = await app.RefreshAsync(new RefreshRequest("north"), ct);
 - **Typed end to end.** The generator writes the client, the app wiring and the message names (`OrderCommandsMessages`).
   Mistakes are build errors: a method of the wrong shape, a bad or repeated name, a type missing from the JSON context. It uses
   your JsonSerializerContext, so trimming and AOT keep working.
-- **Blazor isn't touched.** Messages travel beside the UI on the app's connection to the relay.
+- **Blazor isn't touched.** Messages travel beside the UI on the app's connection to the relay. On WPF and WinForms, setting
+  `blazorWebView.DeferLocalWebView = true` before `HostPage` lets a hidden/tray app answer app messages without starting
+  local Edge WebView2 until the window is actually shown.
 
 **Long jobs:** reply as soon as the job starts (for example with a run id) and add a status message to check on it later. The
 relay waits 30 seconds for a reply by default, 5 minutes at most.

@@ -19,8 +19,10 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
 {
     public partial class BlazorWebView : BlazorWebViewFormBase, IBlazorWebView
     {
-        public CoreWebView2CookieManager CookieManager => WebView.CoreWebView2.CookieManager;
+        public CoreWebView2CookieManager CookieManager => WebView?.CoreWebView2?.CookieManager!;
         private bool IsRefreshing { get; set; } = false;
+        private bool _deferLocalWebView;
+        private bool _deferredStartQueued;
 
         public override IFileProvider CreateFileProvider(string contentRootDir) => RemoteWebView.RemoteWebView.CreateFileProvider(contentRootDir, HostPage);
 
@@ -106,6 +108,24 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
 
         /// <summary>Someone joined or left the shared session, or control moved. Needs relay 10.0.15 or later.</summary>
         public event EventHandler<ParticipantsChangedEventArgs>? ParticipantsChanged;
+
+        public void FireLocalPageNeeded()
+        {
+            Invoke(() =>
+            {
+                if (!IsLocalWebViewDeferred) return;
+                LocalPageNeeded?.Invoke(this, EventArgs.Empty);
+                _ = EnsureLocalWebViewAsync();
+            });
+        }
+
+        /// <summary>
+        /// Raised while <see cref="DeferLocalWebView"/> is holding back the local WebView2 and a remote browser asks to see the
+        /// session, which it can do only once this app's own page has loaded. May be raised again while the browser waits.
+        /// The control then
+        /// starts WebView2 by itself; the form does not have to be shown.
+        /// </summary>
+        public event EventHandler? LocalPageNeeded;
 
 
         public event EventHandler<ConnectedEventArgs>? Connected;
@@ -234,12 +254,115 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
             }
         }
 
+        /// <summary>
+        /// When <see langword="true"/> in remote mode (<see cref="ServerUri"/> set), starts the remote relay session and
+        /// <see cref="AppMessages"/> without creating or initializing the local Edge WebView2 process while the control is
+        /// not visible (for example, a tray app whose <c>Form.Show()</c> has not been called yet). Local WebView2 initializes
+        /// automatically when the control becomes visible (replaying any queued <see cref="NavigateToUrl"/> or
+        /// <see cref="NavigateToString"/> call), or on demand via <see cref="EnsureLocalWebViewAsync"/>. Ignored in local mode.
+        /// </summary>
+        [Browsable(false)]
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public bool DeferLocalWebView
+        {
+            get => _deferLocalWebView;
+            set
+            {
+                if (_deferLocalWebView == value) return;
+                _deferLocalWebView = value;
+                if (!value && WebViewManager is { IsLocalWebViewDeferred: true })
+                {
+                    _ = EnsureLocalWebViewAsync();
+                }
+            }
+        }
+
+        /// <summary>True when the remote session is running with local WebView2 initialization still deferred.</summary>
+        [Browsable(false)]
+        public bool IsLocalWebViewDeferred => WebViewManager?.IsLocalWebViewDeferred ?? _deferLocalWebView;
+
+        /// <summary>True once the local WebView2 has finished initializing.</summary>
+        [Browsable(false)]
+        public bool IsLocalWebViewInitialized => WebViewManager?.IsLocalWebViewInitialized ?? false;
+
+        /// <summary>
+        /// Initializes the local WebView2 on demand after starting with <see cref="DeferLocalWebView"/> enabled, replaying
+        /// any pending <see cref="NavigateToUrl"/> or <see cref="NavigateToString"/> call once ready.
+        /// </summary>
+        public Task<bool> EnsureLocalWebViewAsync()
+        {
+            _deferLocalWebView = false;
+            if (WebViewManager is not null)
+            {
+                return WebViewManager.EnsureLocalWebViewAsync(WebView);
+            }
+            if (RequiredStartupPropertiesSet)
+            {
+                base.StartWebViewCoreIfPossible();
+                if (WebViewManager is not null)
+                {
+                    return WebViewManager.EnsureLocalWebViewAsync(WebView);
+                }
+            }
+            return Task.FromResult(false);
+        }
+
+        protected override bool RequiredStartupPropertiesSet =>
+            (Created || (_deferLocalWebView && ServerUri != null)) &&
+            WebView != null &&
+            HostPage != null &&
+            Services != null;
+
+        protected override void StartWebViewCoreIfPossible()
+        {
+            if (IsAncestorSiteInDesignMode)
+            {
+                return;
+            }
+            if (_deferLocalWebView && ServerUri != null && RequiredStartupPropertiesSet)
+            {
+                // Visible alone is also true for a control that has no parent yet, so it counts only once the control is created.
+                // A control added to a form that is already open gets here (OnCreateControl) without a VisibleChanged.
+                if (Created && Visible)
+                {
+                    _ = EnsureLocalWebViewAsync();
+                    return;
+                }
+                if (WebViewManager != null) return;
+                if (_deferredStartQueued) return;
+                _deferredStartQueued = true;
+                if (!IsHandleCreated)
+                {
+                    CreateHandle();
+                }
+                BeginInvoke(new Action(() =>
+                {
+                    _deferredStartQueued = false;
+                    if (!IsDisposed && WebViewManager == null)
+                    {
+                        base.StartWebViewCoreIfPossible();
+                    }
+                }));
+                return;
+            }
+            base.StartWebViewCoreIfPossible();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible && _deferLocalWebView && ServerUri != null && !IsAncestorSiteInDesignMode)
+            {
+                _ = EnsureLocalWebViewAsync();
+            }
+        }
+
         public override WebView2WebViewManager CreateWebViewManager(WebView2Control webview, IServiceProvider services, Dispatcher dispatcher, IFileProvider fileProvider, JSComponentConfigurationStore store, string hostPageRelativePath,string hostPagePathWithinFileProvider, Action<UrlLoadingEventArgs> externalNavigationStarting, Action<BlazorWebViewInitializingEventArgs> blazorWebViewInitializing, Action<BlazorWebViewInitializedEventArgs> blazorWebViewInitialized, ILogger logger)
         {
             if (ServerUri == null)
                  return new WebView2WebViewManager(webview, services, dispatcher, fileProvider,store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting,blazorWebViewInitializing,blazorWebViewInitialized,logger);
             else
-                 return new RemoteWebView2Manager(this, webview, services, dispatcher, fileProvider, store,hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized, logger);
+                 return new RemoteWebView2Manager(this, webview, services, dispatcher, fileProvider, store,hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting, blazorWebViewInitializing, blazorWebViewInitialized, logger, deferWebViewInit: _deferLocalWebView);
         }
 
         public void Restart() => RemoteWebView.RemoteWebView.Restart(this);

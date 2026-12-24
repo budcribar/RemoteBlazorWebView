@@ -151,7 +151,7 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
 
 		private void OnServicesPropertyChanged() => StartWebViewCoreIfPossible();
 
-		protected bool RequiredStartupPropertiesSet =>
+		protected virtual bool RequiredStartupPropertiesSet =>
 			Created &&
 			_webview != null &&
 			HostPage != null &&
@@ -161,7 +161,7 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
 		{
 			return new WebView2WebViewManager(webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting,blazorWebViewInitializing,blazorWebViewInitialized,logger);
 		}
-		protected void StartWebViewCoreIfPossible()
+		protected virtual void StartWebViewCoreIfPossible()
 		{
 			// We never start the Blazor code in design time because it doesn't make sense to run
 			// a Razor component in the designer.
