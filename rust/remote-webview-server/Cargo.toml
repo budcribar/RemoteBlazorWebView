@@ -29,7 +29,7 @@ sha1 = "0.10.6"
 tokio = { version = "1.49.0", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "0.1.18"
-tonic = { version = "0.14.2", features = ["transport"] }
+tonic = { version = "0.14.2", features = ["gzip", "transport"] }
 tonic-prost = "0.14.2"
 tonic-web = "0.14.2"
 tower-http = { version = "0.6.11", features = ["cors"] }
