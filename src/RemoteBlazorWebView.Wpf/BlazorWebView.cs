@@ -24,6 +24,11 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
     public class BlazorWebView : BlazorWebViewBase, IBlazorWebView, IVoiceHost
     {
+        public BlazorWebView()
+        {
+            IsVisibleChanged += OnIsVisibleChanged;
+        }
+
         public CoreWebView2CookieManager CookieManager => WebView?.CoreWebView2?.CookieManager!;
         private bool IsRefreshing { get; set; } = false;
         private bool _deferLocalWebView;
@@ -121,9 +126,11 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
         /// <summary>
         /// When <see langword="true"/> in remote mode (<see cref="ServerUri"/> set), starts the remote relay session and
-        /// <see cref="AppMessages"/> without creating or initializing the local Edge WebView2 process. Call
-        /// <see cref="EnsureLocalWebViewAsync"/> (or set this back to <see langword="false"/>) when the window is later shown.
-        /// Ignored in local mode (<see cref="ServerUri"/> is <see langword="null"/>), where the local WebView2 is required.
+        /// <see cref="AppMessages"/> without creating or initializing the local Edge WebView2 process while the control is
+        /// not visible (for example, a tray or <c>--no-window</c> startup where <c>Window.Show()</c> has not been called).
+        /// Local WebView2 initializes automatically when the control becomes visible (replaying any queued
+        /// <see cref="NavigateToUrl"/> or <see cref="NavigateToString"/> call), or on demand via
+        /// <see cref="EnsureLocalWebViewAsync"/>. Ignored in local mode (<see cref="ServerUri"/> is <see langword="null"/>).
         /// </summary>
         public bool DeferLocalWebView
         {
@@ -165,6 +172,23 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
                 }
             }
             return Task.FromResult(false);
+        }
+
+        private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (e.NewValue is true && _deferLocalWebView && ServerUri != null)
+            {
+                _ = EnsureLocalWebViewAsync();
+            }
+        }
+
+        public override void OnApplyTemplate()
+        {
+            base.OnApplyTemplate();
+            if (_deferLocalWebView && IsVisible && ServerUri != null)
+            {
+                _ = EnsureLocalWebViewAsync();
+            }
         }
 
         protected override bool RequiredStartupPropertiesSet =>

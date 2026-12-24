@@ -104,6 +104,20 @@ handed over. An id therefore proves nothing: each page also picks a secret key, 
 relay accepts input, a hand-over or a restart from a connection only with that connection's key. Nothing to configure.
 An app built with packages from before keys existed sends none and works as before, without this protection.
 
+# Lazy local WebView2 (headless / tray WPF sessions)
+
+A WPF app that starts hidden (for example a tray app or an unattended session driven by a remote browser or [app messages](src/RemoteWebView.AppMessages.Generators/README.md)) does not need to launch Edge WebView2 until the local window is actually shown. Set `DeferLocalWebView = true` before `HostPage`:
+
+```csharp
+blazorWebView.DeferLocalWebView = true;
+blazorWebView.HostPage = @"wwwroot\index.html";
+```
+
+- While the control is not visible (e.g. `Window.Show()` has not been called yet, or the control is `Hidden`/`Collapsed`), the remote relay connection, file sync, and `AppMessages` start immediately without creating a local WebView2 environment or `msedgewebview2.exe` process.
+- Any `NavigateToUrl` or `NavigateToString` call made while deferred (including the owner page opened by `[RemoteBlazor(ShareControl = true)]`) is queued.
+- When the control later becomes visible (for example, the user clicks the tray icon and your app calls `window.Show()`), local WebView2 initializes automatically and replays the latest queued navigation. You can also call `await blazorWebView.EnsureLocalWebViewAsync()` explicitly if you need to await initialization.
+- Ignored in local mode (`ServerUri == null`), where the local WebView2 is required. Currently supported on WPF (`PeakSWC.RemoteBlazorWebView.Wpf`).
+
 # Samples
 
 Check out the tutorial at https://github.com/budcribar/RemoteBlazorWebViewTutorial
