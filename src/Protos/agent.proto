@@ -426,6 +426,23 @@ service AgentAdmin {
   rpc SetAlertSettings(AlertSettingsRequest) returns (MetricsCommandResponse);
   // Tells the agent an alert was handled or cleared in Admin, so a repeat opens a new one. Offline: the agent clears it after 7 days.
   rpc SetAlertState(AlertStateRequest) returns (MetricsCommandResponse);
+  // What technicians did on each computer, for the shop's activity log. Only for the admin site itself (every shop). The relay
+  // replays the recent actions it still holds first, so save by action_id.
+  rpc WatchActions(google.protobuf.Empty) returns (stream TechnicianAction);
+}
+
+message TechnicianAction {
+  string action_id = 1;     // unique; the same action has the same id in every replay
+  google.protobuf.Timestamp at = 2;
+  string machine_id = 3;
+  string machine_name = 4;
+  string group = 5;
+  string action = 6;        // "session_started", "session_start_cancelled", "session_ended", "update_requested", "update_cancelled",
+                            // "uninstall_requested", "uninstall_cancelled", "fix_started"; more may follow
+  string detail = 7;        // plain words, may be empty; for a fix it is text from the PC
+  string user_id = 8;       // the signed-in caller, empty without sign-in
+  string requester = 9;     // the signed-in name with the caller's label, as in StartSessionRequest.requester
+  string approved_by = 10;  // updates and uninstalls: the label the caller sent
 }
 
 message AlertUpload {
