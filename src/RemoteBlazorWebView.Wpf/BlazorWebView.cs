@@ -204,6 +204,7 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
                 _deferredStartQueued = true;
                 Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
                 {
+                    _deferredStartQueued = false;
                     if (!IsDisposed && WebViewManager == null)
                     {
                         base.StartWebViewCoreIfPossible();
@@ -434,6 +435,25 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 
         /// <summary>Someone joined or left the shared session, or control moved. Needs relay 10.0.15 or later.</summary>
         public event EventHandler<ParticipantsChangedEventArgs>? ParticipantsChanged;
+
+        public void FireLocalPageNeeded()
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (!IsLocalWebViewDeferred) return;
+                LocalPageNeeded?.Invoke(this, EventArgs.Empty);
+                _ = EnsureLocalWebViewAsync();
+            });
+        }
+
+        /// <summary>
+        /// Raised while <see cref="DeferLocalWebView"/> is holding back the local WebView2 and a remote browser asks to see the
+        /// session, which it can do only once this app's own page has loaded. May be raised again while the browser waits.
+        /// The control then
+        /// starts WebView2 as soon as it is in a shown window, so an app that never showed its window must show it here (it can be
+        /// off-screen, and hidden again after BlazorWebViewInitialized).
+        /// </summary>
+        public event EventHandler? LocalPageNeeded;
 
         public event EventHandler<ConnectedEventArgs>? Connected;
         public event EventHandler<DisconnectedEventArgs>? Disconnected;

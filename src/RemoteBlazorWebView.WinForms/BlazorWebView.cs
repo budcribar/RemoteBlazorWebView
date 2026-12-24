@@ -109,6 +109,24 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
         /// <summary>Someone joined or left the shared session, or control moved. Needs relay 10.0.15 or later.</summary>
         public event EventHandler<ParticipantsChangedEventArgs>? ParticipantsChanged;
 
+        public void FireLocalPageNeeded()
+        {
+            Invoke(() =>
+            {
+                if (!IsLocalWebViewDeferred) return;
+                LocalPageNeeded?.Invoke(this, EventArgs.Empty);
+                _ = EnsureLocalWebViewAsync();
+            });
+        }
+
+        /// <summary>
+        /// Raised while <see cref="DeferLocalWebView"/> is holding back the local WebView2 and a remote browser asks to see the
+        /// session, which it can do only once this app's own page has loaded. May be raised again while the browser waits.
+        /// The control then
+        /// starts WebView2 by itself; the form does not have to be shown.
+        /// </summary>
+        public event EventHandler? LocalPageNeeded;
+
 
         public event EventHandler<ConnectedEventArgs>? Connected;
         public event EventHandler<DisconnectedEventArgs>? Disconnected;
@@ -301,8 +319,16 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
             {
                 return;
             }
-            if (_deferLocalWebView && ServerUri != null && !Visible && RequiredStartupPropertiesSet && WebViewManager == null)
+            if (_deferLocalWebView && ServerUri != null && RequiredStartupPropertiesSet)
             {
+                // Visible alone is also true for a control that has no parent yet, so it counts only once the control is created.
+                // A control added to a form that is already open gets here (OnCreateControl) without a VisibleChanged.
+                if (Created && Visible)
+                {
+                    _ = EnsureLocalWebViewAsync();
+                    return;
+                }
+                if (WebViewManager != null) return;
                 if (_deferredStartQueued) return;
                 _deferredStartQueued = true;
                 if (!IsHandleCreated)
@@ -311,6 +337,7 @@ namespace PeakSWC.RemoteBlazorWebView.WindowsForms
                 }
                 BeginInvoke(new Action(() =>
                 {
+                    _deferredStartQueued = false;
                     if (!IsDisposed && WebViewManager == null)
                     {
                         base.StartWebViewCoreIfPossible();

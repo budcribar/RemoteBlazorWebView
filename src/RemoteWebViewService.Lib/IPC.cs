@@ -31,6 +31,9 @@ namespace PeakSWC.RemoteWebView
         /// <summary>The app asked for "participants:" messages (CreateWebView participantEvents).</summary>
         public bool ParticipantEvents { get; set; }
 
+        /// <summary>The app asked for "localPageNeeded:" messages (CreateWebView localPageEvents).</summary>
+        public bool LocalPageEvents { get; set; }
+
         /// <summary>Who may be given control (the session's own list). Null in tests that build an IPC on its own.</summary>
         public SessionControllers? Controllers { get; init; }
 

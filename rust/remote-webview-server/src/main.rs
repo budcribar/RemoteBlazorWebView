@@ -101,6 +101,7 @@ struct Session {
     owner_token: RwLock<String>,
     enable_mirrors: bool,
     participant_events: bool,
+    local_page_events: bool,
     create_tx: mpsc::Sender<Result<WebMessageResponse, Status>>,
     browser_messages: tokio::sync::broadcast::Sender<StringRequest>,
     message_history: Mutex<Vec<StringRequest>>,
@@ -3355,6 +3356,7 @@ impl WebViewIpc for WebViewService {
             page_served: std::sync::atomic::AtomicBool::new(false),
             enable_mirrors: request.enable_mirrors,
             participant_events: request.participant_events,
+            local_page_events: request.local_page_events,
             create_tx: tx.clone(),
             browser_messages,
             message_history: Mutex::new(Vec::new()),
@@ -6475,6 +6477,17 @@ async fn mirror_page(
     }
     if !session.enable_mirrors {
         return text_response(StatusCode::BAD_REQUEST, "Mirroring is not enabled");
+    }
+    // An app that started without its own page (DeferLocalWebView) opens it when it hears that someone is waiting.
+    if session.local_page_events && !session.in_use.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = session
+            .create_tx
+            .send(Ok(WebMessageResponse {
+                response: "localPageNeeded:".into(),
+                url: String::new(),
+                cookies: String::new(),
+            }))
+            .await;
     }
     let primary_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !session.in_use.load(std::sync::atomic::Ordering::Acquire)
