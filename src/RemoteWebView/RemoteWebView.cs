@@ -372,11 +372,14 @@ namespace PeakSWC.RemoteWebView
                         {
                             try
                             {
-                                foreach (var (name, value) in cookiesDictionary)
+                                if (blazorWebView.CookieManager is { } cookieManager)
                                 {
-                                    var cookie = blazorWebView.CookieManager.CreateCookie(name, value, blazorWebView.ServerUri?.Host, "/");
-                                    // Uncomment the line below if you intend to add/update cookies
-                                    // blazorWebView.CookieManager.AddOrUpdateCookie(cookie);  // TODO
+                                    foreach (var (name, value) in cookiesDictionary)
+                                    {
+                                        var cookie = cookieManager.CreateCookie(name, value, blazorWebView.ServerUri?.Host, "/");
+                                        // Uncomment the line below if you intend to add/update cookies
+                                        // cookieManager.AddOrUpdateCookie(cookie);  // TODO
+                                    }
                                 }
                             }
                             catch (Exception ex)

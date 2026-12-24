@@ -273,10 +273,12 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 			KeyboardNavigation.SetTabNavigation(this, keyboardNavigationMode);
 		}
 
-		protected bool RequiredStartupPropertiesSet =>
+		protected virtual bool RequiredStartupPropertiesSet =>
 			_webview != null &&
 			HostPage != null &&
 			Services != null;
+
+		protected bool IsDisposed => _isDisposed;
 
 		/// <inheritdoc cref="FrameworkElement.OnApplyTemplate" />
 		public override void OnApplyTemplate()
@@ -294,7 +296,14 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 				}
 				webView.AllowExternalDrop = false;
 				_webview = webView;
-				StartWebViewCoreIfPossible();
+				if (_webviewManager != null)
+				{
+					_webviewManager.AttachLocalWebView(webView);
+				}
+				else
+				{
+					StartWebViewCoreIfPossible();
+				}
 			}
 		}
 
@@ -310,7 +319,7 @@ namespace PeakSWC.RemoteBlazorWebView.Wpf
 		{
 			return new WebView2WebViewManager(webview, services, dispatcher, fileProvider, store, hostPageRelativePath, hostPagePathWithinFileProvider, externalNavigationStarting,blazorWebViewInitializing,blazorWebViewInitialized,logger);
 		}
-		protected void StartWebViewCoreIfPossible()
+		protected virtual void StartWebViewCoreIfPossible()
 		{
 			CheckDisposed();
 
