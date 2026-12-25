@@ -269,6 +269,11 @@ message AlertSettingsCommand {
   double memory_commit_percent = 6;     // 0 = the agent's default
   int32 app_crash_repeats = 7;          // same app this many times ... (0 = default 3)
   int32 app_crash_window_hours = 8;     // ... within this many hours (0 = default 24) raises it to Warning
+  int32 pending_restart_warning_days = 9; // 0 = the agent's default (3); Info until a restart has been pending this many days, then Warning
+  int32 wifi_drops_threshold = 10;      // this many Wi-Fi drops on one network ... (0 = default 3)
+  int32 wifi_drops_window_minutes = 11; // ... within this many minutes (0 = default 60) raise wifi-drops
+  int32 wifi_weak_signal_dbm = 12;      // a signal below this raises wifi-weak; always negative (0 = default -75)
+  int32 wifi_consecutive_reads = 13;    // 15-minute reads in a row before wifi-weak or router-unreachable (0 = default 3)
 }
 
 message AlertStateCommand {
