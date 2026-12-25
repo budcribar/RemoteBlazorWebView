@@ -29,6 +29,7 @@ use tracing::{Event as TraceEvent, Subscriber, debug, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
 use uuid::Uuid;
 
+mod actions;
 mod ci_map;
 mod http_policy;
 mod progress_watch;
@@ -76,6 +77,8 @@ type UpdateOutbound = Pin<Box<dyn Stream<Item = Result<agent::UpdateRpcdProgress
 type UninstallOutbound = Pin<Box<dyn Stream<Item = Result<agent::UninstallRpcdProgress, Status>> + Send>>;
 type MetricsOutbound = Pin<Box<dyn Stream<Item = Result<agent::MetricsUpload, Status>> + Send>>;
 type AlertsOutbound = Pin<Box<dyn Stream<Item = Result<agent::AlertUpload, Status>> + Send>>;
+type ActionsOutbound =
+    Pin<Box<dyn Stream<Item = Result<agent::TechnicianAction, Status>> + Send>>;
 
 // A browser reload closes its IPC stream just before the HTTP refresh handler
 // can flag the session for restart. Keep that handoff short so a real browser
@@ -366,6 +369,7 @@ struct AppState {
     public_base_url: Option<String>,
     metrics_events: tokio::sync::broadcast::Sender<agent::MetricsUpload>,
     alert_events: tokio::sync::broadcast::Sender<agent::AlertUpload>,
+    actions: Arc<actions::ActionLog>,
     update_state: Arc<Mutex<AgentUpdateState>>,
     update_events: tokio::sync::broadcast::Sender<ProgressEvent<agent::UpdateRpcdProgress>>,
     uninstall_state: Arc<Mutex<AgentUninstallState>>,
@@ -396,6 +400,9 @@ struct AgentLaunch {
     machine_id: String,
     progress: agent::LaunchProgress,
     updated: SystemTime,
+    /// The signed-in user ID of whoever asked for the session (empty without sign-in), and the name shown for them.
+    started_by: String,
+    requester: String,
 }
 
 struct AgentUpdate {
@@ -981,6 +988,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     type WatchUninstallRpcdStream = UninstallOutbound;
     type WatchMetricsStream = MetricsOutbound;
     type WatchAlertsStream = AlertsOutbound;
+    type WatchActionsStream = ActionsOutbound;
 
     async fn get_agents(
         &self,
@@ -1045,15 +1053,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::StartSessionRequest>,
     ) -> Result<GrpcResponse<agent::StartSessionResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
-        let requester_user_id = remote_ticket_from_metadata(request.metadata())
-            .and_then(|ticket| {
-                self.state
-                    .ticket_secret
-                    .as_deref()
-                    .and_then(|secret| read_remote_ticket(&ticket, secret))
-            })
-            .map(|payload| payload.oid)
-            .filter(|oid| !oid.trim().is_empty());
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let admin_key_valid = access.admin_key_valid;
         let request = request.into_inner();
         let refuse = |error: &str| {
@@ -1113,31 +1113,12 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             }
         }
         let hidden = request.hidden && !require_consent;
-        let requester = if let Some(verified_name) = access.user_name.as_deref() {
-            let trimmed = request.requester.trim();
-            if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')'))
-                && close > open + 1
-                && close == trimmed.len() - 1
-            {
-                let label = trimmed[open + 1..close].trim();
-                if !label.is_empty() && label.len() <= 32 && !label.chars().any(char::is_control) {
-                    format!("{verified_name} ({label})")
-                } else {
-                    verified_name.to_owned()
-                }
-            } else {
-                verified_name.to_owned()
-            }
-        } else if request.requester.trim().is_empty() {
-            "Someone".into()
-        } else {
-            request.requester.trim().into()
-        };
+        let requester = caller.requester(&request.requester);
         let launch = agent::LaunchCommand {
             request_id: request_id.clone(),
             session_id: session_id.clone(),
             server_url: base_url.clone(),
-            requester,
+            requester: requester.clone(),
             require_consent,
             group: info.group.clone(),
             hidden,
@@ -1156,14 +1137,16 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     percent: 0,
                 },
                 updated: SystemTime::now(),
+                started_by: caller.user_id.clone(),
+                requester: requester.clone(),
             },
         );
         drop(launches);
-        if let Some(uid) = requester_user_id {
+        if !caller.user_id.is_empty() {
             let mut controllers = self.state.session_controllers.lock().await;
             let now = Instant::now();
             controllers.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(600));
-            controllers.insert(session_id.clone(), (now, uid));
+            controllers.insert(session_id.clone(), (now, caller.user_id.clone()));
         }
         self.state.launch_events.send(()).ok();
         if commands
@@ -1176,6 +1159,21 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             self.state.launches.lock().await.remove(&request_id);
             return refuse(OFFLINE_ERROR);
         }
+        let detail = if require_consent {
+            "Asked the person at the PC"
+        } else {
+            "Unattended"
+        };
+        actions::record(
+            &self.state,
+            &request.machine_id,
+            actions::SESSION_STARTED,
+            &caller.user_id,
+            &requester,
+            detail,
+            "",
+        )
+        .await;
         Ok(GrpcResponse::new(agent::StartSessionResponse {
             accepted: true,
             request_id,
@@ -1241,6 +1239,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::CancelCommand>,
     ) -> Result<GrpcResponse<()>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request_id = request.into_inner().request_id;
         let (machine_id, stage) = self
             .state
@@ -1268,6 +1267,16 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         {
             return Err(Status::failed_precondition("That computer is offline"));
         }
+        actions::record(
+            &self.state,
+            &machine_id,
+            actions::SESSION_START_CANCELLED,
+            &caller.user_id,
+            &caller.requester(""),
+            "",
+            "",
+        )
+        .await;
         Ok(GrpcResponse::new(()))
     }
 
@@ -1276,7 +1285,9 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::EndSessionRequest>,
     ) -> Result<GrpcResponse<agent::EndSessionResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
-        let machine_id = request.into_inner().machine_id;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
+        let request = request.into_inner();
+        let machine_id = request.machine_id;
         let Ok((info, command_tx)) =
             find_agent(&self.state, &machine_id, access.group_scope.as_deref()).await
         else {
@@ -1321,6 +1332,16 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             })
             .await
             .map_err(|_| Status::failed_precondition("That computer is offline"))?;
+        actions::record(
+            &self.state,
+            &machine_id,
+            actions::SESSION_ENDED,
+            &caller.user_id,
+            &caller.requester(&request.requester),
+            "",
+            "",
+        )
+        .await;
         Ok(GrpcResponse::new(agent::EndSessionResponse {
             outcome: 1,
             request_id,
@@ -1393,6 +1414,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::UpdateRpcdAdminRequest>,
     ) -> Result<GrpcResponse<agent::UpdateRpcdProgress>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let admin_key_valid = access.admin_key_valid;
         if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
         {
@@ -1463,7 +1485,24 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             return Err(Status::failed_precondition("That computer is offline"));
         }
         match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
-            Ok(Ok(progress)) => Ok(GrpcResponse::new(progress)),
+            Ok(Ok(progress)) => {
+                let detail = actions::install_detail(
+                    &[&request.channel, &request.version],
+                    " ",
+                    &progress.stage,
+                );
+                actions::record(
+                    &self.state,
+                    &machine_id,
+                    actions::UPDATE_REQUESTED,
+                    &caller.user_id,
+                    &caller.requester(""),
+                    &detail,
+                    &request.approved_by,
+                )
+                .await;
+                Ok(GrpcResponse::new(progress))
+            }
             Ok(Err(_)) | Err(_) => {
                 self.state
                     .update_state
@@ -1540,6 +1579,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::UpdateRpcdWatchRequest>,
     ) -> Result<GrpcResponse<agent::CancelUpdateRpcdResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request = request.into_inner();
         let response = try_send_agent_command(
             &self.state,
@@ -1554,6 +1594,18 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             },
         )
         .await;
+        if response.sent {
+            actions::record(
+                &self.state,
+                &request.machine_id,
+                actions::UPDATE_CANCELLED,
+                &caller.user_id,
+                &caller.requester(""),
+                "",
+                "",
+            )
+            .await;
+        }
         Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
             sent: response.sent,
             error: response.error,
@@ -1565,6 +1617,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::UninstallRpcdAdminRequest>,
     ) -> Result<GrpcResponse<agent::UninstallRpcdProgress>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let admin_key_valid = access.admin_key_valid;
         if self.state.admin_key.is_none() && !(self.state.authorization_enabled && admin_key_valid)
         {
@@ -1639,7 +1692,29 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             return Err(Status::failed_precondition("That computer is offline"));
         }
         match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
-            Ok(Ok(progress)) => Ok(GrpcResponse::new(progress)),
+            Ok(Ok(progress)) => {
+                let part = |chosen: bool, name: &'static str| if chosen { name } else { "" };
+                let detail = actions::install_detail(
+                    &[
+                        part(request.remove_app, "app"),
+                        part(request.remove_agent, "agent"),
+                        part(request.remove_saved_state, "saved state"),
+                    ],
+                    ", ",
+                    &progress.stage,
+                );
+                actions::record(
+                    &self.state,
+                    &machine_id,
+                    actions::UNINSTALL_REQUESTED,
+                    &caller.user_id,
+                    &caller.requester(""),
+                    &detail,
+                    &request.approved_by,
+                )
+                .await;
+                Ok(GrpcResponse::new(progress))
+            }
             Ok(Err(_)) | Err(_) => {
                 self.state
                     .uninstall_state
@@ -1717,6 +1792,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         request: Request<agent::UninstallRpcdWatchRequest>,
     ) -> Result<GrpcResponse<agent::CancelUninstallRpcdResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request = request.into_inner();
         let response = try_send_agent_command(
             &self.state,
@@ -1731,6 +1807,18 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             },
         )
         .await;
+        if response.sent {
+            actions::record(
+                &self.state,
+                &request.machine_id,
+                actions::UNINSTALL_CANCELLED,
+                &caller.user_id,
+                &caller.requester(""),
+                "",
+                "",
+            )
+            .await;
+        }
         Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
             sent: response.sent,
             error: response.error,
@@ -1898,6 +1986,20 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             }
         });
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
+    }
+    async fn watch_actions(
+        &self,
+        request: Request<()>,
+    ) -> Result<GrpcResponse<Self::WatchActionsStream>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        // Names who did what, which the admin site shows to a shop's owner only, so a shop's own ticket cannot read it here.
+        if access.group_scope.is_some() {
+            return Err(Status::permission_denied(
+                "Technician actions are for the admin site only",
+            ));
+        }
+        let actions = ReceiverStream::new(self.state.actions.subscribe());
+        Ok(GrpcResponse::new(Box::pin(actions.map(Ok))))
     }
     async fn ack_alerts(
         &self,
@@ -2522,9 +2624,13 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                             match body {
                                 Some(agent::agent_message::Body::Heartbeat(heartbeat)) => {
                                     let mut changed = false;
+                                    let mut fix = None;
                                     {
                                         let mut agents = state.agents.write().await;
                                         if let Some(record) = agents.get_mut(&machine_id).filter(|record| record.connection_id == id) {
+                                            if actions::starts_fix(&record.info, &heartbeat) {
+                                                fix = Some((heartbeat.session_id.clone(), heartbeat.activity_summary.clone()));
+                                            }
                                             changed = record.info.signed_in_user != heartbeat.signed_in_user
                                                 || record.info.session_running != heartbeat.session_running
                                                 || record.info.session_id != heartbeat.session_id
@@ -2549,6 +2655,9 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             record.info.activity_kind = heartbeat.activity_kind;
                                             record.info.last_seen = Some(timestamp_from_system_time(SystemTime::now()));
                                         }
+                                    }
+                                    if let Some((session_id, summary)) = fix {
+                                        actions::record_fix(&state, &machine_id, &session_id, &summary).await;
                                     }
                                     if changed {
                                         let _ = state.agent_events.send(());
@@ -2579,6 +2688,8 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                                     machine_id: machine_id.clone(),
                                                     progress: progress.clone(),
                                                     updated: SystemTime::now(),
+                                                    started_by: String::new(),
+                                                    requester: String::new(),
                                                 },
                                             );
                                             launch_updated = true;
@@ -5101,6 +5212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_base_url,
         metrics_events: tokio::sync::broadcast::channel(256).0,
         alert_events: tokio::sync::broadcast::channel(256).0,
+        actions: Arc::default(),
         update_state: Arc::new(Mutex::new(AgentUpdateState::default())),
         update_events: tokio::sync::broadcast::channel(256).0,
         uninstall_state: Arc::new(Mutex::new(AgentUninstallState::default())),
@@ -6875,6 +6987,7 @@ mod tests {
             public_base_url: Some("https://relay.example".into()),
             metrics_events: tokio::sync::broadcast::channel(16).0,
             alert_events: tokio::sync::broadcast::channel(16).0,
+            actions: Default::default(),
             update_state: Default::default(),
             update_events: tokio::sync::broadcast::channel(16).0,
             uninstall_state: Default::default(),
@@ -7061,6 +7174,25 @@ mod tests {
         );
         record_update_progress(&state, "PC-1", update("new", "downloading")).await;
         assert_eq!(next.await.unwrap().unwrap().into_inner().request_id, "new");
+
+        // Only what reached the computer is in the activity log, under the id it registered with.
+        let cancel = |machine_id: &str| {
+            let service = admin(&state);
+            let request = admin_request(agent::UpdateRpcdWatchRequest {
+                machine_id: machine_id.into(),
+                ..Default::default()
+            });
+            async move { service.cancel_update_rpcd(request).await }
+        };
+        assert!(!cancel("nope").await.unwrap().into_inner().sent);
+        assert!(cancel("pc-1").await.unwrap().into_inner().sent);
+        let mut log = state.actions.subscribe();
+        let logged = std::iter::from_fn(|| log.try_recv().ok())
+            .map(|action| (action.machine_id, action.action))
+            .collect::<Vec<_>>();
+        let expected = [actions::UPDATE_REQUESTED, actions::UPDATE_CANCELLED]
+            .map(|action| ("PC-1".to_owned(), action.to_owned()));
+        assert_eq!(logged, expected);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 Rust implementation of the RemoteBlazorWebView relay server. It compiles the canonical `src/Protos/webview.proto` and `src/Protos/agent.proto` and serves HTTP/WebSockets, gRPC-Web, and native HTTP/2 gRPC on a **single port** with optional TLS (ALPN `h2` / `http/1.1`).
 
-Implemented capabilities include session lifecycle (`WebViewIPC`), chunked file transfer with client/server caching, browser streaming and shared control (`BrowserIPC`), mirror waiting/reconnect/restart flows, `FileWatcherIPC`, `ClientIPC`, `AgentHub` / `AgentAdmin`, in-session voice signaling, and `RemoteTicket` authorization.
+Implemented capabilities include session lifecycle (`WebViewIPC`), chunked file transfer with client/server caching, browser streaming and shared control (`BrowserIPC`), mirror waiting/reconnect/restart flows, `FileWatcherIPC`, `ClientIPC`, `AgentHub` / `AgentAdmin` (with `WatchActions`, the technician actions Admin saves in a shop's activity log), in-session voice signaling, and `RemoteTicket` authorization.
 
 ## Run locally
 

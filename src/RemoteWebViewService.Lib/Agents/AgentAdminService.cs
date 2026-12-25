@@ -158,6 +158,29 @@ namespace PeakSWC.RemoteWebView.Agents
             return new MetricsCommandResponse { Sent = sent, Error = sent ? string.Empty : error };
         }
 
+        public override async Task WatchActions(Empty request, IServerStreamWriter<TechnicianAction> responseStream, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            // Names who did what, which the admin site shows to a shop's owner only, so a shop's own ticket cannot read it here.
+            if (access.GroupScope != null)
+                throw new RpcException(new Status(StatusCode.PermissionDenied, "Technician actions are for the admin site only"));
+            RequireMutation(access, context);
+            using var subscription = registry.SubscribeActions();
+            var token = context.CancellationToken;
+            try
+            {
+                await foreach (var action in subscription.Reader.ReadAllAsync(token).ConfigureAwait(false))
+                    await responseStream.WriteAsync(action, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // The admin site disconnected; it gets the recent actions again when it is back.
+            }
+        }
+
+        private void Record(ServerCallContext context, string machineId, string action, string? requested = null, string? detail = null, string? approvedBy = null) =>
+            registry.RecordAction(machineId, action, RequesterUserId(context), GetRequester(requested, context), detail, approvedBy);
+
         /// <summary>
         /// A caller that isn't scoped to a shop needs the admin key when one is configured (the rule CancelLaunch uses), unless its ticket
         /// already says it may act for every shop: the admin site's own service identity, or a full admin.
@@ -188,9 +211,13 @@ namespace PeakSWC.RemoteWebView.Agents
             string actor = string.IsNullOrWhiteSpace(access.CallerRole) ? requester : $"{requester} ({access.CallerRole})";
 
             if (response.Accepted)
+            {
                 AgentEvents.Info(logger, Category,
                     $"Diagnostics requested on {who} by {actor}: request {response.RequestId}, session {response.SessionId}, " +
                     (outcome.RequireConsent ? "consent required" : "unattended"));
+                Record(context, request.MachineId, AgentRegistry.ActionSessionStarted, request.Requester,
+                    outcome.RequireConsent ? "Asked the person at the PC" : "Unattended");
+            }
             else
                 AgentEvents.Info(logger, Category, $"Diagnostics request on {who} by {actor} refused: {response.Error}");
 
@@ -224,7 +251,11 @@ namespace PeakSWC.RemoteWebView.Agents
             if (outcome == CancelLaunchOutcome.NotFound)
                 throw new RpcException(new Status(StatusCode.NotFound, "No launch with that request_id"));
             if (outcome == CancelLaunchOutcome.Queued)
+            {
                 AgentEvents.Info(logger, Category, $"Cancel requested for launch {request.RequestId}");
+                if (registry.LaunchMachine(request.RequestId) is { } machineId)
+                    Record(context, machineId, AgentRegistry.ActionSessionStartCancelled);
+            }
             return new Empty();
         }
 
@@ -248,6 +279,7 @@ namespace PeakSWC.RemoteWebView.Agents
             {
                 string who = string.IsNullOrEmpty(result.MachineName) ? request.MachineId : $"{result.MachineName} ({request.MachineId})";
                 AgentEvents.Info(logger, Category, $"Diagnostics end requested on {who} by {requester}: request {result.RequestId}");
+                Record(context, request.MachineId, AgentRegistry.ActionSessionEnded, request.Requester);
             }
             return new EndSessionResponse { Outcome = result.Outcome, RequestId = result.RequestId };
         }
@@ -301,8 +333,14 @@ namespace PeakSWC.RemoteWebView.Agents
             var progress = outcome.Progress ?? throw new RpcException(new Status(StatusCode.Internal, "The update did not return a status"));
             AgentEvents.Info(logger, Category,
                 $"RPCD update on {who}: channel '{request.Channel}', version '{request.Version}', approved {request.Approved}, stage {progress.Stage}, request {progress.RequestId}");
+            Record(context, request.MachineId, AgentRegistry.ActionUpdateRequested,
+                detail: string.Join(" ", new[] { request.Channel, request.Version, RefusedNote(progress.Stage) }.Where(part => !string.IsNullOrWhiteSpace(part))),
+                approvedBy: request.ApprovedBy);
             return progress;
         }
+
+        /// <summary>The computer's agent can answer a request with a refusal; the log says so instead of reading as if it went ahead.</summary>
+        private static string RefusedNote(string stage) => stage is "refused" or "failed" ? $"({stage} by the computer)" : string.Empty;
 
         public override async Task<CancelUpdateRpcdResponse> CancelUpdateRpcd(UpdateRpcdWatchRequest request, ServerCallContext context)
         {
@@ -310,7 +348,10 @@ namespace PeakSWC.RemoteWebView.Agents
             RequireMutation(access, context);
             bool sent = registry.CancelUpdateRpcd(request.MachineId, request.RequestId, access.GroupScope, out var error);
             if (sent)
+            {
                 AgentEvents.Info(logger, Category, $"RPCD update cancel sent to {request.MachineId} (request '{request.RequestId}')");
+                Record(context, request.MachineId, AgentRegistry.ActionUpdateCancelled);
+            }
             return new CancelUpdateRpcdResponse { Sent = sent, Error = sent ? string.Empty : error };
         }
 
@@ -391,6 +432,10 @@ namespace PeakSWC.RemoteWebView.Agents
             var progress = outcome.Progress ?? throw new RpcException(new Status(StatusCode.Internal, "The uninstall did not return a status"));
             AgentEvents.Info(logger, Category,
                 $"RPCD uninstall on {who}: app={request.RemoveApp}, agent={request.RemoveAgent}, savedState={request.RemoveSavedState}, approved={request.Approved}, stage {progress.Stage}, request {progress.RequestId}");
+            var parts = string.Join(", ", new[] { request.RemoveApp ? "app" : "", request.RemoveAgent ? "agent" : "", request.RemoveSavedState ? "saved state" : "" }
+                .Where(part => part.Length > 0));
+            Record(context, request.MachineId, AgentRegistry.ActionUninstallRequested,
+                detail: $"{parts} {RefusedNote(progress.Stage)}".Trim(), approvedBy: request.ApprovedBy);
             return progress;
         }
 
@@ -400,7 +445,10 @@ namespace PeakSWC.RemoteWebView.Agents
             RequireMutation(access, context);
             bool sent = registry.CancelUninstallRpcd(request.MachineId, request.RequestId, access.GroupScope, out var error);
             if (sent)
+            {
                 AgentEvents.Info(logger, Category, $"RPCD uninstall cancel sent to {request.MachineId} (request '{request.RequestId}')");
+                Record(context, request.MachineId, AgentRegistry.ActionUninstallCancelled);
+            }
             return new CancelUninstallRpcdResponse { Sent = sent, Error = sent ? string.Empty : error };
         }
 
