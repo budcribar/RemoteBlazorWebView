@@ -370,6 +370,8 @@ namespace PeakSWC.RemoteWebView.Agents
                     || info.ActivitySummary != heartbeat.ActivitySummary
                     || info.ActivityKind != heartbeat.ActivityKind;
 
+                RecordFixNoLock(entry, heartbeat);
+
                 entry.Online = true;
                 entry.LastSeen = time.GetUtcNow();
                 info.SignedInUser = heartbeat.SignedInUser;
@@ -699,6 +701,7 @@ namespace PeakSWC.RemoteWebView.Agents
                 {
                     Group = entry.Group,
                     StartedBy = requesterUserId ?? string.Empty,
+                    Requester = requester ?? string.Empty,
                     Latest = new LaunchProgress
                     {
                         RequestId = requestId,
@@ -1179,6 +1182,8 @@ namespace PeakSWC.RemoteWebView.Agents
             public string Group { get; set; } = string.Empty;
             /// <summary>The signed-in user id of whoever asked for the session (empty without sign-in). See <see cref="StartedBy(string)"/>.</summary>
             public string StartedBy { get; init; } = string.Empty;
+            /// <summary>The name shown for them, with the caller's label.</summary>
+            public string Requester { get; init; } = string.Empty;
             public LaunchProgress Latest { get; set; } = new();
             public DateTimeOffset Updated { get; set; }
             public List<Channel<LaunchProgress>> Subscribers { get; } = [];

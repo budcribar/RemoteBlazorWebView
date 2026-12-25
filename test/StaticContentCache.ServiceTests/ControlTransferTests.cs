@@ -514,7 +514,7 @@ public class ControlTransferTests
         remote.Leave(); // the remote user's tab closes while it has control
 
         await WaitFor(() => s.State.PrimaryClientId == "owner");
-        Assert.Equal(1u, s.State.BrowserIPC.SequenceNum);
+        await WaitFor(() => s.State.BrowserIPC.SequenceNum == 1u); // reset just after control moves
         Assert.False(s.State.Token.IsCancellationRequested); // the session goes on
         await WaitFor(() => owner.Messages.Contains("primaryChanged:owner"));
         await WaitFor(() => owner.LastRoster() is { } r && r.Select(p => p.Id).SequenceEqual(["owner"]));
