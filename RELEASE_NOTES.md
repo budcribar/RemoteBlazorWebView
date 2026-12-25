@@ -1,5 +1,22 @@
 # Release notes
 
+## 11.0.1.1
+
+Same .NET 11.0.1 base as 11.0.1. Upgrade the relay first, then the packages: an older relay does not wake a deferred app for a remote browser.
+
+### Packages
+
+- **`DeferLocalWebView`** (WPF and WinForms, off by default). An app that starts hidden does not launch Edge WebView2 until its window is shown. App messages work meanwhile. See the README.
+- **`LocalPageNeeded`** is raised when a remote browser is waiting for a deferred app. WinForms then starts WebView2 by itself; a WPF app must show its window.
+
+### Relay (.NET and Rust)
+
+- Tells a deferred app when a remote browser is waiting for its page.
+- **`AgentAdmin.WatchActions`** streams who started, ended, updated or uninstalled what on each computer to the admin site. The newest 1000 are kept in memory.
+- An agent reports the version of the shop's test list it saved, and `AgentInfo` carries it.
+- RemoteTicket sign-in accepts a valid `x-admin-key` alongside relay tickets.
+- The Rust relay closes its remaining gaps with the .NET relay, including voice room permissions, file stream cleanup, upload limits, CORS, HSTS and gzip.
+
 ## 11.0.1
 
 Updated for .NET 11.0.1 (SDK `11.0.101`, ASP.NET Core `11.0.1`, MAUI WebView packages `11.0.20`), including upstream `Web.JS` `FocusOnNavigate` and `Virtualize` fixes from `dotnet/aspnetcore` `v11.0.1` and `SharedSource` logging updates from `dotnet/maui` `11.0.20`, plus typed `[AppMessageContract]` relay calls (`PeakSWC.RemoteWebView.AppMessages`) and `UseRecording` relay simulation support.
