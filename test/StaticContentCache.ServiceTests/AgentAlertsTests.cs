@@ -87,6 +87,11 @@ public class AgentAlertsTests
             DisabledKinds = { "app_crash", "APP_CRASH", " ", "overheating" },
             LowDiskFreeGb = double.NaN,
             MemoryCommitPercent = 90,
+            PendingRestartWarningDays = 5,
+            WifiDropsThreshold = 4,
+            WifiDropsWindowMinutes = 30,
+            WifiWeakSignalDbm = -70,
+            WifiConsecutiveReads = 2,
         };
 
         Assert.False(registry.SetAlertSettings("m-1", settings, "shop-b", out var error));
@@ -97,6 +102,9 @@ public class AgentAlertsTests
         Assert.Equal(["app_crash", "overheating"], sent.AlertSettings.DisabledKinds);
         Assert.Equal(0, sent.AlertSettings.LowDiskFreeGb); // not a number: the agent's default
         Assert.Equal(90, sent.AlertSettings.MemoryCommitPercent);
+        Assert.Equal(5, sent.AlertSettings.PendingRestartWarningDays);
+        Assert.Equal((4, 30, -70, 2), (sent.AlertSettings.WifiDropsThreshold, sent.AlertSettings.WifiDropsWindowMinutes,
+            sent.AlertSettings.WifiWeakSignalDbm, sent.AlertSettings.WifiConsecutiveReads));
 
         Assert.True(registry.AckAlerts("m-1", 9, "shop-a", out _));
         Assert.True(connection.Commands.TryRead(out var ack));
