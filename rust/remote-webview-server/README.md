@@ -22,6 +22,14 @@ $env:REMOTEWEBVIEW_TLS_KEY_PATH = "$env:TEMP\rbwv-rust-devcert.key"
 - **TLS**: `REMOTEWEBVIEW_TLS_CERT_PATH` + `REMOTEWEBVIEW_TLS_KEY_PATH`, or `REMOTEWEBVIEW_TLS_CERT_PEM` + `REMOTEWEBVIEW_TLS_KEY_PEM` (supports single-line `\n`-escaped env vars).
 - **Caching & files**: `REMOTEWEBVIEW_USE_CLIENT_CACHE`, `REMOTEWEBVIEW_USE_SERVER_CACHE`, `CACHE_TIMEOUT_SECONDS` (default `600`), `REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT`.
 - **Auth & agents**: `Authorization__Provider=RemoteTicket`, `RelayTicket__AuthorityUrl`, `RelayTicket__SigningKey`, `PUBLIC_BASE_URL`, `AGENT_ENROLLMENT_KEYS`, `AGENT_ADMIN_KEY`.
+- **CORS**: `Cors__AllowedOrigins` (a list separated by `,` or `;`, or `Cors__AllowedOrigins__0`, `__1`, ...). When omitted, any origin may call the gRPC-Web services.
+
+### Compared with the C# relay
+
+- **HSTS**: sent on every HTTPS response (365 days), except for `localhost` and in Development. The relay terminates TLS itself, so no proxy adds it.
+- **gRPC compression**: every service reads gzip. Only `AgentAdmin` answers with gzip; the C# relay does so for every service, but session messages are small and compressing them costs latency and memory.
+- **HTTP compression**: none. The C# relay doesn't compress over HTTPS either.
+- **HTTPS redirect**: none. There is one port, and with TLS on it plain HTTP gets no answer. The C# relay turns the redirect off in the same setup.
 
 ## Performance Summary (Rust vs. `.NET 11`)
 

@@ -24,13 +24,18 @@ use sha2::Digest;
 use std::path::Path;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
-use tonic::{Request, Response as GrpcResponse, Status, Streaming};
-use tower_http::cors::{Any, CorsLayer};
+use tonic::{codec::CompressionEncoding, Request, Response as GrpcResponse, Status, Streaming};
 use tracing::{Event as TraceEvent, Subscriber, debug, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*, registry::LookupSpan};
 use uuid::Uuid;
 
 mod actions;
+mod ci_map;
+mod http_policy;
+mod progress_watch;
+
+use ci_map::CiMap;
+use progress_watch::{AGENT_ACK_TIMEOUT, ProgressEvent, ProgressWatch, WatchedProgress};
 
 pub mod webview {
     tonic::include_proto!("webview");
@@ -345,7 +350,7 @@ struct AppState {
     grpc_streams: Arc<std::sync::atomic::AtomicU64>,
     event_log: Arc<std::sync::Mutex<VecDeque<(SystemTime, Vec<String>)>>>,
     process_metrics: Arc<std::sync::Mutex<(Instant, ProcessMetrics)>>,
-    agents: Arc<RwLock<HashMap<String, AgentRecord>>>,
+    agents: Arc<RwLock<CiMap<AgentRecord>>>,
     agent_events: tokio::sync::broadcast::Sender<()>,
     agent_connection_id: Arc<std::sync::atomic::AtomicU64>,
     enrollment_keys: Vec<String>,
@@ -359,21 +364,29 @@ struct AppState {
     group_cache: Arc<Mutex<HashMap<String, (Instant, RemoteTicketGroupInfo)>>>,
     http_client: reqwest::Client,
     latest_release: Arc<RwLock<Option<agent::ReleaseAvailableCommand>>>,
-    launches: Arc<Mutex<HashMap<String, AgentLaunch>>>,
+    launches: Arc<Mutex<CiMap<AgentLaunch>>>,
     launch_events: tokio::sync::broadcast::Sender<()>,
     public_base_url: Option<String>,
     metrics_events: tokio::sync::broadcast::Sender<agent::MetricsUpload>,
     alert_events: tokio::sync::broadcast::Sender<agent::AlertUpload>,
     actions: Arc<actions::ActionLog>,
     update_state: Arc<Mutex<AgentUpdateState>>,
-    update_events: tokio::sync::broadcast::Sender<()>,
+    update_events: tokio::sync::broadcast::Sender<ProgressEvent<agent::UpdateRpcdProgress>>,
     uninstall_state: Arc<Mutex<AgentUninstallState>>,
-    uninstall_events: tokio::sync::broadcast::Sender<()>,
+    uninstall_events: tokio::sync::broadcast::Sender<ProgressEvent<agent::UninstallRpcdProgress>>,
     tls_enabled: bool,
     ping_interval: Duration,
     session_controllers: Arc<Mutex<HashMap<String, (Instant, String)>>>,
     shutdown_reasons: Arc<Mutex<HashMap<String, (Instant, String)>>>,
 }
+
+const FORGET_REQUEST_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+// Words Admin matches on: keep them the same as AgentRegistry in the C# relay.
+const NO_AGENT_ERROR: &str = "No computer was chosen";
+const UNKNOWN_AGENT_ERROR: &str = "That computer isn't registered with the relay";
+const OFFLINE_ERROR: &str = "That computer is offline";
+const UNKNOWN_LAUNCH_ERROR: &str = "No launch with that request_id";
 
 struct AgentRecord {
     info: agent::AgentInfo,
@@ -405,10 +418,42 @@ struct PendingUpdateAck {
 
 #[derive(Default)]
 struct AgentUpdateState {
-    updates: HashMap<String, AgentUpdate>,
-    latest_by_machine: HashMap<String, String>,
-    latest_status_by_machine: HashMap<String, agent::UpdateRpcdProgress>,
-    pending: HashMap<String, PendingUpdateAck>,
+    updates: CiMap<AgentUpdate>,
+    latest_by_machine: CiMap<String>,
+    pending: CiMap<PendingUpdateAck>,
+}
+
+impl AgentUpdateState {
+    /// The stored snapshot of one request, or of the computer's latest when `request_id` is empty.
+    fn stored(&self, machine_id: &str, request_id: &str) -> Option<&agent::UpdateRpcdProgress> {
+        let id = if request_id.is_empty() {
+            self.latest_by_machine.get(machine_id)?
+        } else {
+            request_id
+        };
+        self.updates.get(id).map(|entry| &entry.progress)
+    }
+
+    fn forget_expired(&mut self, now: SystemTime) {
+        let expired = self
+            .updates
+            .iter()
+            .filter(|(_, entry)| {
+                now.duration_since(entry.updated).unwrap_or_default() >= FORGET_REQUEST_AFTER
+            })
+            .map(|(id, entry)| (id.clone(), entry.machine_id.clone()))
+            .collect::<Vec<_>>();
+        for (id, machine_id) in expired {
+            self.updates.remove(&id);
+            if self
+                .latest_by_machine
+                .get(&machine_id)
+                .is_some_and(|latest| latest.eq_ignore_ascii_case(&id))
+            {
+                self.latest_by_machine.remove(&machine_id);
+            }
+        }
+    }
 }
 
 struct AgentUninstall {
@@ -424,10 +469,42 @@ struct PendingUninstallAck {
 
 #[derive(Default)]
 struct AgentUninstallState {
-    uninstalls: HashMap<String, AgentUninstall>,
-    latest_by_machine: HashMap<String, String>,
-    latest_status_by_machine: HashMap<String, agent::UninstallRpcdProgress>,
-    pending: HashMap<String, PendingUninstallAck>,
+    uninstalls: CiMap<AgentUninstall>,
+    latest_by_machine: CiMap<String>,
+    pending: CiMap<PendingUninstallAck>,
+}
+
+impl AgentUninstallState {
+    /// The stored snapshot of one request, or of the computer's latest when `request_id` is empty.
+    fn stored(&self, machine_id: &str, request_id: &str) -> Option<&agent::UninstallRpcdProgress> {
+        let id = if request_id.is_empty() {
+            self.latest_by_machine.get(machine_id)?
+        } else {
+            request_id
+        };
+        self.uninstalls.get(id).map(|entry| &entry.progress)
+    }
+
+    fn forget_expired(&mut self, now: SystemTime) {
+        let expired = self
+            .uninstalls
+            .iter()
+            .filter(|(_, entry)| {
+                now.duration_since(entry.updated).unwrap_or_default() >= FORGET_REQUEST_AFTER
+            })
+            .map(|(id, entry)| (id.clone(), entry.machine_id.clone()))
+            .collect::<Vec<_>>();
+        for (id, machine_id) in expired {
+            self.uninstalls.remove(&id);
+            if self
+                .latest_by_machine
+                .get(&machine_id)
+                .is_some_and(|latest| latest.eq_ignore_ascii_case(&id))
+            {
+                self.latest_by_machine.remove(&machine_id);
+            }
+        }
+    }
 }
 
 struct AgentHubService {
@@ -882,22 +959,25 @@ async fn agent_list_snapshot(state: &AppState, group_scope: Option<&str>) -> age
     agent::AgentList { agents }
 }
 
-async fn ensure_agent_scope(
+/// The computer with this id, when the caller may see it.
+async fn find_agent(
     state: &AppState,
     machine_id: &str,
     group_scope: Option<&str>,
-) -> Result<(), Status> {
-    let agents = state.agents.read().await;
-    let visible = agents.get(machine_id).is_some_and(|record| {
-        group_scope.is_none_or(|group| record.info.group.eq_ignore_ascii_case(group))
-    });
-    if visible {
-        Ok(())
-    } else {
-        Err(Status::not_found(
-            "That computer isn't registered with the relay",
-        ))
+) -> Result<(agent::AgentInfo, mpsc::Sender<agent::HubCommand>), &'static str> {
+    if machine_id.trim().is_empty() {
+        return Err(NO_AGENT_ERROR);
     }
+    state
+        .agents
+        .read()
+        .await
+        .get(machine_id)
+        .filter(|record| {
+            group_scope.is_none_or(|group| record.info.group.eq_ignore_ascii_case(group))
+        })
+        .map(|record| (record.info.clone(), record.commands.clone()))
+        .ok_or(UNKNOWN_AGENT_ERROR)
 }
 
 #[tonic::async_trait]
@@ -976,60 +1056,45 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let admin_key_valid = access.admin_key_valid;
         let request = request.into_inner();
-        if request.machine_id.trim().is_empty() {
-            return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                error: "No computer was chosen".into(),
+        let refuse = |error: &str| {
+            Ok(GrpcResponse::new(agent::StartSessionResponse {
+                error: error.into(),
                 ..Default::default()
-            }));
-        }
-        ensure_agent_scope(
+            }))
+        };
+        let (info, commands) = match find_agent(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
         )
-        .await?;
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => return refuse(error),
+        };
+        if !info.online {
+            return refuse(OFFLINE_ERROR);
+        }
+        if info.session_running {
+            return refuse("A session is already running");
+        }
         let Some(base_url) = self.state.public_base_url.clone() else {
             return Err(Status::failed_precondition(
                 "PUBLIC_BASE_URL must be configured to start an agent session",
             ));
         };
-        let (info, commands) = {
-            let agents = self.state.agents.read().await;
-            let Some(record) = agents.get(&request.machine_id) else {
-                return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                    error: "That computer isn't registered with the relay".into(),
-                    ..Default::default()
-                }));
-            };
-            if !record.info.online {
-                return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                    error: "That computer is offline".into(),
-                    ..Default::default()
-                }));
-            }
-            if record.info.session_running {
-                return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                    error: "A session is already running".into(),
-                    ..Default::default()
-                }));
-            }
-            (record.info.clone(), record.commands.clone())
-        };
         {
             let launches = self.state.launches.lock().await;
             let already_starting = launches.values().any(|launch| {
                 launch.machine_id.eq_ignore_ascii_case(&request.machine_id)
-                    && !launch_is_final(launch.progress.stage)
+                    && !launch_watch_terminal(launch.progress.stage)
                     && SystemTime::now()
                         .duration_since(launch.updated)
                         .unwrap_or_default()
                         < Duration::from_secs(180)
             });
             if already_starting {
-                return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                    error: "A start is already in progress for that computer".into(),
-                    ..Default::default()
-                }));
+                return refuse("A start is already in progress for that computer");
             }
         }
         let require_consent = !admin_key_valid || !request.unattended || info.consent_ceiling != 1;
@@ -1061,9 +1126,9 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         };
         let mut launches = self.state.launches.lock().await;
         launches.insert(
-            request_id.clone(),
+            &request_id,
             AgentLaunch {
-                machine_id: request.machine_id.clone(),
+                machine_id: info.machine_id,
                 progress: agent::LaunchProgress {
                     request_id: request_id.clone(),
                     stage: agent::LaunchStage::StageQueued as i32,
@@ -1092,10 +1157,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             .is_err()
         {
             self.state.launches.lock().await.remove(&request_id);
-            return Ok(GrpcResponse::new(agent::StartSessionResponse {
-                error: "That computer is offline".into(),
-                ..Default::default()
-            }));
+            return refuse(OFFLINE_ERROR);
         }
         let detail = if require_consent {
             "Asked the person at the PC"
@@ -1128,23 +1190,17 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let access = authorize_agent_admin(&self.state, request.metadata(), false).await?;
         let request_id = request.into_inner().request_id;
         let mut events = self.state.launch_events.subscribe();
-        let initial = self
+        let (machine_id, initial) = self
             .state
             .launches
             .lock()
             .await
             .get(&request_id)
-            .map(|launch| launch.progress.clone())
-            .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
-        let machine_id = self
-            .state
-            .launches
-            .lock()
+            .map(|launch| (launch.machine_id.clone(), launch.progress.clone()))
+            .ok_or_else(|| Status::not_found(UNKNOWN_LAUNCH_ERROR))?;
+        find_agent(&self.state, &machine_id, access.group_scope.as_deref())
             .await
-            .get(&request_id)
-            .map(|launch| launch.machine_id.clone())
-            .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
-        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
+            .map_err(|_| Status::not_found(UNKNOWN_LAUNCH_ERROR))?;
         let (tx, rx) = mpsc::channel(8);
         let state = self.state.clone();
         tokio::spawn(async move {
@@ -1185,25 +1241,21 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request_id = request.into_inner().request_id;
-        let machine_id = {
-            let launches = self.state.launches.lock().await;
-            let launch = launches
-                .get(&request_id)
-                .ok_or_else(|| Status::not_found("No launch with that request_id"))?;
-            if launch_is_final(launch.progress.stage) {
-                return Ok(GrpcResponse::new(()));
-            }
-            launch.machine_id.clone()
-        };
-        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
-        let command_tx = self
+        let (machine_id, stage) = self
             .state
-            .agents
-            .read()
+            .launches
+            .lock()
             .await
-            .get(&machine_id)
-            .map(|record| record.commands.clone())
-            .ok_or_else(|| Status::not_found("That computer isn't registered with the relay"))?;
+            .get(&request_id)
+            .map(|launch| (launch.machine_id.clone(), launch.progress.stage))
+            .ok_or_else(|| Status::not_found(UNKNOWN_LAUNCH_ERROR))?;
+        let (_, command_tx) =
+            find_agent(&self.state, &machine_id, access.group_scope.as_deref())
+                .await
+                .map_err(|_| Status::not_found(UNKNOWN_LAUNCH_ERROR))?;
+        if launch_is_final(stage) {
+            return Ok(GrpcResponse::new(()));
+        }
         if command_tx
             .send(agent::HubCommand {
                 body: Some(agent::hub_command::Body::Cancel(agent::CancelCommand {
@@ -1236,17 +1288,14 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request = request.into_inner();
         let machine_id = request.machine_id;
-        ensure_agent_scope(&self.state, &machine_id, access.group_scope.as_deref()).await?;
-        let agents = self.state.agents.read().await;
-        let Some(record) = agents.get(&machine_id) else {
+        let Ok((info, command_tx)) =
+            find_agent(&self.state, &machine_id, access.group_scope.as_deref()).await
+        else {
             return Ok(GrpcResponse::new(agent::EndSessionResponse {
-                outcome: 5,
+                outcome: agent::EndSessionOutcome::EndSessionNotFound as i32,
                 ..Default::default()
             }));
         };
-        let info = record.info.clone();
-        let command_tx = record.commands.clone();
-        drop(agents);
         let launches = self.state.launches.lock().await;
         let launch = launches
             .values()
@@ -1377,40 +1426,27 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             return Err(Status::permission_denied("Admin key required"));
         }
         let request = request.into_inner();
-        ensure_agent_scope(
+        let (info, command_tx) = find_agent(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
         )
-        .await?;
-        let (machine_id, machine_name, online, command_tx, ignore_request_id) = {
-            let agents = self.state.agents.read().await;
-            let Some(record) = agents.get(&request.machine_id) else {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
-            };
-            (
-                record.info.machine_id.clone(),
-                record.info.machine_name.clone(),
-                record.info.online,
-                record.commands.clone(),
-                self.state
-                    .update_state
-                    .lock()
-                    .await
-                    .latest_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned(),
-            )
-        };
-        if !online {
-            return Err(Status::failed_precondition("That computer is offline"));
+        .await
+        .map_err(Status::not_found)?;
+        if !info.online {
+            return Err(Status::failed_precondition(OFFLINE_ERROR));
         }
+        let machine_id = info.machine_id;
+        let machine_name = info.machine_name;
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let mut updates = self.state.update_state.lock().await;
-            if updates.pending.contains_key(&machine_id) {
+            // A caller that gave up has dropped its receiver, so it no longer counts as waiting.
+            if updates
+                .pending
+                .get(&machine_id)
+                .is_some_and(|pending| !pending.sender.is_closed())
+            {
                 return Ok(GrpcResponse::new(agent::UpdateRpcdProgress {
                     stage: "refused".into(),
                     terminal: true,
@@ -1419,8 +1455,9 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     ..Default::default()
                 }));
             }
+            let ignore_request_id = updates.latest_by_machine.get(&machine_id).cloned();
             updates.pending.insert(
-                machine_id.clone(),
+                &machine_id,
                 PendingUpdateAck {
                     ignore_request_id,
                     sender: ack_tx,
@@ -1447,7 +1484,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 .remove(&machine_id);
             return Err(Status::failed_precondition("That computer is offline"));
         }
-        match tokio::time::timeout(Duration::from_secs(12), ack_rx).await {
+        match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
             Ok(Ok(progress)) => {
                 let detail = actions::install_detail(
                     &[&request.channel, &request.version],
@@ -1475,7 +1512,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     .remove(&machine_id);
                 tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD update command was not acknowledged");
                 Err(Status::failed_precondition(
-                    "This agent cannot install RPCD updates.",
+                    agent::UpdateRpcdProgress::TOO_OLD_ERROR,
                 ))
             }
         }
@@ -1497,127 +1534,46 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         }
         let request = request.into_inner();
         let requested_id = request.request_id.trim().to_owned();
-        ensure_agent_scope(
+        let (info, command_tx) = find_agent(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
         )
-        .await?;
-        let (machine_id, online, command_tx, initial, terminal) = {
-            let agents = self.state.agents.read().await;
-            let Some(record) = agents.get(&request.machine_id) else {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
-            };
+        .await
+        .map_err(Status::not_found)?;
+        let watch = {
             let updates = self.state.update_state.lock().await;
-            let id = if requested_id.is_empty() {
-                updates
-                    .latest_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                requested_id.clone()
-            };
-            if !id.is_empty()
-                && updates.updates.get(&id).is_some_and(|update| {
-                    !update
-                        .machine_id
-                        .eq_ignore_ascii_case(&record.info.machine_id)
-                })
+            if updates
+                .updates
+                .get(&requested_id)
+                .is_some_and(|entry| !entry.machine_id.eq_ignore_ascii_case(&info.machine_id))
             {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
+                return Err(Status::not_found(UNKNOWN_AGENT_ERROR));
             }
-            let initial = if id.is_empty() {
-                updates
-                    .latest_status_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned()
-            } else {
-                updates
-                    .updates
-                    .get(&id)
-                    .map(|update| update.progress.clone())
-            };
-            let terminal = initial.as_ref().is_some_and(update_is_terminal);
-            (
-                record.info.machine_id.clone(),
-                record.info.online,
-                record.commands.clone(),
-                initial,
-                terminal,
-            )
+            ProgressWatch {
+                initial: updates.stored(&info.machine_id, &requested_id).cloned(),
+                events: self.state.update_events.subscribe(),
+                machine_id: info.machine_id,
+                request_id: requested_id.clone(),
+            }
         };
-        if !online && initial.is_none() {
-            return Err(Status::failed_precondition("That computer is offline"));
+        if !info.online && watch.initial.is_none() {
+            return Err(Status::failed_precondition(OFFLINE_ERROR));
         }
-        if online {
+        if info.online {
             let _ = command_tx.try_send(agent::HubCommand {
                 body: Some(agent::hub_command::Body::UpdateRpcdStatus(
                     agent::UpdateRpcdStatusCommand {
-                        request_id: requested_id.clone(),
+                        request_id: requested_id,
                     },
                 )),
             });
         }
-        let events = self.state.update_events.subscribe();
-        let state = self.state.clone();
         let (tx, rx) = mpsc::channel(16);
-        let id = if requested_id.is_empty() {
-            self.state
-                .update_state
-                .lock()
-                .await
-                .latest_by_machine
-                .get(&machine_id)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            requested_id
-        };
-        tokio::spawn(async move {
-            let mut events = events;
-            let mut last_sent: Option<agent::UpdateRpcdProgress> = None;
-            if let Some(progress) = initial {
-                last_sent = Some(progress.clone());
-                if tx.send(Ok(progress)).await.is_err() || terminal {
-                    return;
-                }
-            }
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    event = events.recv() => match event {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                let updates = state.update_state.lock().await;
-                let progress = if id.is_empty() {
-                    updates.latest_status_by_machine.get(&machine_id).cloned()
-                } else {
-                    updates
-                        .updates
-                        .get(&id)
-                        .map(|update| update.progress.clone())
-                };
-                drop(updates);
-                let Some(progress) =
-                    progress.filter(|progress| last_sent.as_ref() != Some(progress))
-                else {
-                    continue;
-                };
-                last_sent = Some(progress.clone());
-                if tx.send(Ok(progress.clone())).await.is_err() || update_is_terminal(&progress) {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(watch.run(self.state.clone(), tx, AGENT_ACK_TIMEOUT));
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
     }
+
     async fn cancel_update_rpcd(
         &self,
         request: Request<agent::UpdateRpcdWatchRequest>,
@@ -1625,41 +1581,20 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request = request.into_inner();
-        if request.machine_id.trim().is_empty() {
-            return Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
-                error: "No computer was chosen".into(),
-                ..Default::default()
-            }));
-        }
-        ensure_agent_scope(
+        let response = try_send_agent_command(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
-        )
-        .await?;
-        let command_tx = self
-            .state
-            .agents
-            .read()
-            .await
-            .get(&request.machine_id)
-            .map(|record| record.commands.clone());
-        let Some(command_tx) = command_tx else {
-            return Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
-                error: "That computer isn't registered with the relay".into(),
-                ..Default::default()
-            }));
-        };
-        let sent = command_tx
-            .try_send(agent::HubCommand {
+            agent::HubCommand {
                 body: Some(agent::hub_command::Body::CancelUpdateRpcd(
                     agent::CancelUpdateRpcdCommand {
                         request_id: request.request_id.trim().into(),
                     },
                 )),
-            })
-            .is_ok();
-        if sent {
+            },
+        )
+        .await;
+        if response.sent {
             actions::record(
                 &self.state,
                 &request.machine_id,
@@ -1672,12 +1607,8 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             .await;
         }
         Ok(GrpcResponse::new(agent::CancelUpdateRpcdResponse {
-            sent,
-            error: if sent {
-                String::new()
-            } else {
-                "That computer is offline".into()
-            },
+            sent: response.sent,
+            error: response.error,
         }))
     }
 
@@ -1698,40 +1629,27 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             return Err(Status::permission_denied("Admin key required"));
         }
         let request = request.into_inner();
-        ensure_agent_scope(
+        let (info, command_tx) = find_agent(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
         )
-        .await?;
-        let (machine_id, machine_name, online, command_tx, ignore_request_id) = {
-            let agents = self.state.agents.read().await;
-            let Some(record) = agents.get(&request.machine_id) else {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
-            };
-            (
-                record.info.machine_id.clone(),
-                record.info.machine_name.clone(),
-                record.info.online,
-                record.commands.clone(),
-                self.state
-                    .uninstall_state
-                    .lock()
-                    .await
-                    .latest_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned(),
-            )
-        };
-        if !online {
-            return Err(Status::failed_precondition("That computer is offline"));
+        .await
+        .map_err(Status::not_found)?;
+        if !info.online {
+            return Err(Status::failed_precondition(OFFLINE_ERROR));
         }
+        let machine_id = info.machine_id;
+        let machine_name = info.machine_name;
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let mut uninstalls = self.state.uninstall_state.lock().await;
-            if uninstalls.pending.contains_key(&machine_id) {
+            // A caller that gave up has dropped its receiver, so it no longer counts as waiting.
+            if uninstalls
+                .pending
+                .get(&machine_id)
+                .is_some_and(|pending| !pending.sender.is_closed())
+            {
                 return Ok(GrpcResponse::new(agent::UninstallRpcdProgress {
                     stage: "refused".into(),
                     terminal: true,
@@ -1743,8 +1661,9 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     ..Default::default()
                 }));
             }
+            let ignore_request_id = uninstalls.latest_by_machine.get(&machine_id).cloned();
             uninstalls.pending.insert(
-                machine_id.clone(),
+                &machine_id,
                 PendingUninstallAck {
                     ignore_request_id,
                     sender: ack_tx,
@@ -1772,7 +1691,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 .remove(&machine_id);
             return Err(Status::failed_precondition("That computer is offline"));
         }
-        match tokio::time::timeout(Duration::from_secs(12), ack_rx).await {
+        match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
             Ok(Ok(progress)) => {
                 let part = |chosen: bool, name: &'static str| if chosen { name } else { "" };
                 let detail = actions::install_detail(
@@ -1805,7 +1724,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     .remove(&machine_id);
                 tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD uninstall command was not acknowledged");
                 Err(Status::failed_precondition(
-                    "This agent cannot run remote RPCD uninstalls.",
+                    agent::UninstallRpcdProgress::TOO_OLD_ERROR,
                 ))
             }
         }
@@ -1828,119 +1747,43 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         }
         let request = request.into_inner();
         let requested_id = request.request_id.trim().to_owned();
-        ensure_agent_scope(
+        let (info, command_tx) = find_agent(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
         )
-        .await?;
-        let (machine_id, online, command_tx, initial, terminal) = {
-            let agents = self.state.agents.read().await;
-            let Some(record) = agents.get(&request.machine_id) else {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
-            };
+        .await
+        .map_err(Status::not_found)?;
+        let watch = {
             let uninstalls = self.state.uninstall_state.lock().await;
-            let id = if requested_id.is_empty() {
-                uninstalls
-                    .latest_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                requested_id.clone()
-            };
-            if !id.is_empty()
-                && uninstalls.uninstalls.get(&id).is_some_and(|u| {
-                    !u.machine_id.eq_ignore_ascii_case(&record.info.machine_id)
-                })
+            if uninstalls
+                .uninstalls
+                .get(&requested_id)
+                .is_some_and(|entry| !entry.machine_id.eq_ignore_ascii_case(&info.machine_id))
             {
-                return Err(Status::not_found(
-                    "That computer isn't registered with the relay",
-                ));
+                return Err(Status::not_found(UNKNOWN_AGENT_ERROR));
             }
-            let initial = if id.is_empty() {
-                uninstalls
-                    .latest_status_by_machine
-                    .get(&record.info.machine_id)
-                    .cloned()
-            } else {
-                uninstalls.uninstalls.get(&id).map(|u| u.progress.clone())
-            };
-            let terminal = initial.as_ref().is_some_and(uninstall_is_terminal);
-            (
-                record.info.machine_id.clone(),
-                record.info.online,
-                record.commands.clone(),
-                initial,
-                terminal,
-            )
+            ProgressWatch {
+                initial: uninstalls.stored(&info.machine_id, &requested_id).cloned(),
+                events: self.state.uninstall_events.subscribe(),
+                machine_id: info.machine_id,
+                request_id: requested_id.clone(),
+            }
         };
-        if !online && initial.is_none() {
-            return Err(Status::failed_precondition("That computer is offline"));
+        if !info.online && watch.initial.is_none() {
+            return Err(Status::failed_precondition(OFFLINE_ERROR));
         }
-        if online {
+        if info.online {
             let _ = command_tx.try_send(agent::HubCommand {
                 body: Some(agent::hub_command::Body::UninstallRpcdStatus(
                     agent::UninstallRpcdStatusCommand {
-                        request_id: requested_id.clone(),
+                        request_id: requested_id,
                     },
                 )),
             });
         }
-        let events = self.state.uninstall_events.subscribe();
-        let state = self.state.clone();
         let (tx, rx) = mpsc::channel(16);
-        let id = if requested_id.is_empty() {
-            self.state
-                .uninstall_state
-                .lock()
-                .await
-                .latest_by_machine
-                .get(&machine_id)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            requested_id
-        };
-        tokio::spawn(async move {
-            let mut events = events;
-            let mut last_sent: Option<agent::UninstallRpcdProgress> = None;
-            if let Some(progress) = initial {
-                last_sent = Some(progress.clone());
-                if tx.send(Ok(progress)).await.is_err() || terminal {
-                    return;
-                }
-            }
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    event = events.recv() => match event {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                let uninstalls = state.uninstall_state.lock().await;
-                let progress = if id.is_empty() {
-                    uninstalls.latest_status_by_machine.get(&machine_id).cloned()
-                } else {
-                    uninstalls.uninstalls.get(&id).map(|u| u.progress.clone())
-                };
-                drop(uninstalls);
-                let Some(progress) =
-                    progress.filter(|progress| last_sent.as_ref() != Some(progress))
-                else {
-                    continue;
-                };
-                last_sent = Some(progress.clone());
-                if tx.send(Ok(progress.clone())).await.is_err()
-                    || uninstall_is_terminal(&progress)
-                {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(watch.run(self.state.clone(), tx, AGENT_ACK_TIMEOUT));
         Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -1951,41 +1794,20 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let caller = actions::Caller::new(&self.state, request.metadata(), &access);
         let request = request.into_inner();
-        if request.machine_id.trim().is_empty() {
-            return Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
-                error: "No computer was chosen".into(),
-                ..Default::default()
-            }));
-        }
-        ensure_agent_scope(
+        let response = try_send_agent_command(
             &self.state,
             &request.machine_id,
             access.group_scope.as_deref(),
-        )
-        .await?;
-        let command_tx = self
-            .state
-            .agents
-            .read()
-            .await
-            .get(&request.machine_id)
-            .map(|record| record.commands.clone());
-        let Some(command_tx) = command_tx else {
-            return Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
-                error: "That computer isn't registered with the relay".into(),
-                ..Default::default()
-            }));
-        };
-        let sent = command_tx
-            .try_send(agent::HubCommand {
+            agent::HubCommand {
                 body: Some(agent::hub_command::Body::CancelUninstallRpcd(
                     agent::CancelUninstallRpcdCommand {
                         request_id: request.request_id.trim().into(),
                     },
                 )),
-            })
-            .is_ok();
-        if sent {
+            },
+        )
+        .await;
+        if response.sent {
             actions::record(
                 &self.state,
                 &request.machine_id,
@@ -1998,12 +1820,8 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             .await;
         }
         Ok(GrpcResponse::new(agent::CancelUninstallRpcdResponse {
-            sent,
-            error: if sent {
-                String::new()
-            } else {
-                "That computer is offline".into()
-            },
+            sent: response.sent,
+            error: response.error,
         }))
     }
     async fn watch_metrics(
@@ -2035,12 +1853,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<()>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         if request.through_seq > 0 {
             let command = agent::HubCommand {
                 body: Some(agent::hub_command::Body::MetricsAck(
@@ -2049,7 +1861,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     },
                 )),
             };
-            try_send_agent_command(&self.state, &request.machine_id, command).await;
+            try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await;
         }
         Ok(GrpcResponse::new(()))
     }
@@ -2059,12 +1871,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         let Some(mut schedule) = request.schedule else {
             return Err(Status::invalid_argument("schedule is required"));
         };
@@ -2074,16 +1880,11 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 error: "revision must be positive".into(),
             }));
         }
-        schedule.check_ids = schedule
-            .check_ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| id.trim().chars().take(64).collect())
-            .collect::<Vec<_>>();
-        schedule.check_ids.truncate(16);
+        schedule.check_ids = clean_names(schedule.check_ids, 16);
         let response = try_send_agent_command(
             &self.state,
             &request.machine_id,
+            access.group_scope.as_deref(),
             agent::HubCommand {
                 body: Some(agent::hub_command::Body::MetricsSchedule(schedule)),
             },
@@ -2097,12 +1898,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         let command = agent::HubCommand {
             body: Some(agent::hub_command::Body::CollectMetrics(
                 agent::CollectMetricsCommand {
@@ -2111,7 +1906,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             )),
         };
         Ok(GrpcResponse::new(
-            try_send_agent_command(&self.state, &request.machine_id, command).await,
+            try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await,
         ))
     }
     async fn use_recording(
@@ -2120,12 +1915,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         let refuse = |error: &str| {
             Ok(GrpcResponse::new(agent::MetricsCommandResponse {
                 error: error.into(),
@@ -2150,15 +1939,16 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         {
             return refuse("name must be 1-100 letters, digits, '.', '_' or '-'");
         }
-        let simulated = self
-            .state
-            .agents
-            .read()
-            .await
-            .get(&request.machine_id)
-            .map(|record| record.info.simulated);
-        if simulated == Some(false) {
-            return refuse("Not a simulated computer");
+        match find_agent(
+            &self.state,
+            &request.machine_id,
+            access.group_scope.as_deref(),
+        )
+        .await
+        {
+            Ok((info, _)) if info.simulated => {}
+            Ok(_) => return refuse("Not a simulated computer"),
+            Err(error) => return refuse(error),
         }
         let command = agent::HubCommand {
             body: Some(agent::hub_command::Body::UseRecording(
@@ -2171,7 +1961,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             )),
         };
         Ok(GrpcResponse::new(
-            try_send_agent_command(&self.state, &request.machine_id, command).await,
+            try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await,
         ))
     }
     async fn watch_alerts(
@@ -2217,12 +2007,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<()>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         if request.through_seq > 0 {
             let command = agent::HubCommand {
                 body: Some(agent::hub_command::Body::AlertsAck(
@@ -2231,7 +2015,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     },
                 )),
             };
-            try_send_agent_command(&self.state, &request.machine_id, command).await;
+            try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await;
         }
         Ok(GrpcResponse::new(()))
     }
@@ -2241,12 +2025,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         let Some(mut settings) = request.settings else {
             return Err(Status::invalid_argument("settings is required"));
         };
@@ -2256,19 +2034,14 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 error: "revision must be positive".into(),
             }));
         }
-        settings.disabled_kinds = settings
-            .disabled_kinds
-            .into_iter()
-            .filter(|kind| !kind.trim().is_empty())
-            .map(|kind| kind.trim().chars().take(64).collect())
-            .collect::<Vec<_>>();
-        settings.disabled_kinds.truncate(128);
+        settings.disabled_kinds = clean_names(settings.disabled_kinds, 32);
         settings.low_disk_free_gb = finite_positive(settings.low_disk_free_gb);
         settings.low_disk_free_percent = finite_positive(settings.low_disk_free_percent);
         settings.memory_commit_percent = finite_positive(settings.memory_commit_percent);
         let response = try_send_agent_command(
             &self.state,
             &request.machine_id,
+            access.group_scope.as_deref(),
             agent::HubCommand {
                 body: Some(agent::hub_command::Body::AlertSettings(settings)),
             },
@@ -2282,12 +2055,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
     ) -> Result<GrpcResponse<agent::MetricsCommandResponse>, Status> {
         let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
         let request = request.into_inner();
-        ensure_agent_scope(
-            &self.state,
-            &request.machine_id,
-            access.group_scope.as_deref(),
-        )
-        .await?;
         if request.alert_id.trim().is_empty() {
             return Ok(GrpcResponse::new(agent::MetricsCommandResponse {
                 sent: false,
@@ -2309,49 +2076,111 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             )),
         };
         Ok(GrpcResponse::new(
-            try_send_agent_command(&self.state, &request.machine_id, command).await,
+            try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await,
         ))
     }
 }
 
+/// Sends to an online computer the caller may see. Never queued for an offline one: Admin sends these again.
 async fn try_send_agent_command(
     state: &AppState,
     machine_id: &str,
+    group_scope: Option<&str>,
     command: agent::HubCommand,
 ) -> agent::MetricsCommandResponse {
-    if machine_id.trim().is_empty() {
-        return agent::MetricsCommandResponse {
-            error: "No computer was chosen".into(),
-            ..Default::default()
-        };
-    }
-    let Some((online, sender)) = state
-        .agents
-        .read()
-        .await
-        .get(machine_id)
-        .map(|record| (record.info.online, record.commands.clone()))
-    else {
-        return agent::MetricsCommandResponse {
-            error: "That computer isn't registered with the relay".into(),
-            ..Default::default()
-        };
+    let sent = match find_agent(state, machine_id, group_scope).await {
+        Err(error) => Err(error),
+        Ok((info, commands)) if info.online => {
+            commands.try_send(command).map_err(|_| OFFLINE_ERROR)
+        }
+        Ok(_) => Err(OFFLINE_ERROR),
     };
-    if !online {
-        return agent::MetricsCommandResponse {
-            error: "That computer is offline".into(),
-            ..Default::default()
-        };
+    agent::MetricsCommandResponse {
+        sent: sent.is_ok(),
+        error: sent.err().unwrap_or_default().into(),
     }
-    match sender.try_send(command) {
-        Ok(()) => agent::MetricsCommandResponse {
-            sent: true,
-            error: String::new(),
-        },
-        Err(_) => agent::MetricsCommandResponse {
-            error: "That computer is offline".into(),
-            ..Default::default()
-        },
+}
+
+/// The first `max` characters.
+fn cut(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Trimmed, non-empty names without repeats (ignoring case), each at most 64 characters.
+fn clean_names(names: Vec<String>, max: usize) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for name in names {
+        let name = cut(name.trim(), 64);
+        if !name.is_empty() && !kept.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
+            kept.push(name);
+            if kept.len() == max {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+/// Keeps an agent's run within the limits of the C# relay. The text in it is the PC's.
+fn trim_run(run: agent::MetricsRun) -> agent::MetricsRun {
+    agent::MetricsRun {
+        run_id: cut(&run.run_id, 64),
+        check_id: cut(&run.check_id, 64),
+        instance_id: cut(&run.instance_id, 128),
+        instance_label: cut(&run.instance_label, 128),
+        outcome: cut(&run.outcome, 32),
+        summary: cut(&run.summary, 300),
+        app_version: cut(&run.app_version, 64),
+        metrics: run
+            .metrics
+            .into_iter()
+            .filter(|m| !m.id.trim().is_empty() && m.value.is_finite())
+            .take(16)
+            .map(|m| agent::MetricValue {
+                id: cut(&m.id, 64),
+                label: cut(&m.label, 64),
+                unit: cut(&m.unit, 16),
+                ..m
+            })
+            .collect(),
+        ..run
+    }
+}
+
+/// Keeps an agent's alert within the limits of the C# relay. The text in it is the PC's.
+fn trim_alert(mut alert: agent::AgentAlert) -> agent::AgentAlert {
+    // The newest source events are at the end.
+    let old_events = alert.source_events.len().saturating_sub(4);
+    agent::AgentAlert {
+        alert_id: cut(&alert.alert_id, 64),
+        kind: cut(&alert.kind, 64),
+        instance_id: cut(&alert.instance_id, 128),
+        instance_label: cut(&alert.instance_label, 128),
+        count: alert.count.max(1),
+        summary: cut(&alert.summary, 300),
+        app_version: cut(&alert.app_version, 64),
+        facts: alert
+            .facts
+            .into_iter()
+            .filter(|fact| !fact.name.trim().is_empty())
+            .take(8)
+            .map(|fact| agent::AlertFact {
+                name: cut(&fact.name, 64),
+                value: cut(&fact.value, 128),
+            })
+            .collect(),
+        source_events: alert
+            .source_events
+            .split_off(old_events)
+            .into_iter()
+            .map(|event| agent::AlertSourceEvent {
+                channel: cut(&event.channel, 64),
+                provider: cut(&event.provider, 128),
+                ..event
+            })
+            .collect(),
+        related_checks: clean_names(alert.related_checks, 4),
+        ..alert
     }
 }
 
@@ -2387,13 +2216,47 @@ fn uninstall_is_terminal(progress: &agent::UninstallRpcdProgress) -> bool {
         )
 }
 
+impl WatchedProgress for agent::UpdateRpcdProgress {
+    const TOO_OLD_ERROR: &'static str = "This agent cannot install RPCD updates.";
+
+    fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    fn is_terminal(&self) -> bool {
+        update_is_terminal(self)
+    }
+
+    async fn stored(state: &AppState, machine_id: &str, request_id: &str) -> Option<Self> {
+        let updates = state.update_state.lock().await;
+        updates.stored(machine_id, request_id).cloned()
+    }
+}
+
+impl WatchedProgress for agent::UninstallRpcdProgress {
+    const TOO_OLD_ERROR: &'static str = "This agent cannot uninstall RPCD remotely.";
+
+    fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    fn is_terminal(&self) -> bool {
+        uninstall_is_terminal(self)
+    }
+
+    async fn stored(state: &AppState, machine_id: &str, request_id: &str) -> Option<Self> {
+        let uninstalls = state.uninstall_state.lock().await;
+        uninstalls.stored(machine_id, request_id).cloned()
+    }
+}
+
 async fn sweep_agent_state(state: AppState) {
     let now = SystemTime::now();
     let mut agents_changed = false;
     let mut timed_out_machines = Vec::new();
     {
         let mut agents = state.agents.write().await;
-        agents.retain(|_, record| {
+        agents.retain(|record| {
             let last_seen = record
                 .info
                 .last_seen
@@ -2429,49 +2292,13 @@ async fn sweep_agent_state(state: AppState) {
     }
     {
         let mut launches = state.launches.lock().await;
-        launches.retain(|_, launch| {
+        launches.retain(|launch| {
             now.duration_since(launch.updated).unwrap_or_default()
-                < Duration::from_secs(24 * 60 * 60)
+                < FORGET_REQUEST_AFTER
         });
     }
-    {
-        let mut updates = state.update_state.lock().await;
-        let expired = updates
-            .updates
-            .iter()
-            .filter(|(_, update)| {
-                now.duration_since(update.updated).unwrap_or_default()
-                    >= Duration::from_secs(24 * 60 * 60)
-            })
-            .map(|(request_id, update)| (request_id.clone(), update.machine_id.clone()))
-            .collect::<Vec<_>>();
-        for (request_id, machine_id) in expired {
-            updates.updates.remove(&request_id);
-            if updates.latest_by_machine.get(&machine_id) == Some(&request_id) {
-                updates.latest_by_machine.remove(&machine_id);
-                updates.latest_status_by_machine.remove(&machine_id);
-            }
-        }
-    }
-    {
-        let mut uninstalls = state.uninstall_state.lock().await;
-        let expired = uninstalls
-            .uninstalls
-            .iter()
-            .filter(|(_, u)| {
-                now.duration_since(u.updated).unwrap_or_default()
-                    >= Duration::from_secs(24 * 60 * 60)
-            })
-            .map(|(request_id, u)| (request_id.clone(), u.machine_id.clone()))
-            .collect::<Vec<_>>();
-        for (request_id, machine_id) in expired {
-            uninstalls.uninstalls.remove(&request_id);
-            if uninstalls.latest_by_machine.get(&machine_id) == Some(&request_id) {
-                uninstalls.latest_by_machine.remove(&machine_id);
-                uninstalls.latest_status_by_machine.remove(&machine_id);
-            }
-        }
-    }
+    state.update_state.lock().await.forget_expired(now);
+    state.uninstall_state.lock().await.forget_expired(now);
 }
 
 async fn record_update_progress(
@@ -2481,28 +2308,18 @@ async fn record_update_progress(
 ) {
     let now = SystemTime::now();
     let mut updates = state.update_state.lock().await;
-    let expired = updates
-        .updates
-        .iter()
-        .filter(|(_, update)| {
-            now.duration_since(update.updated).unwrap_or_default()
-                >= Duration::from_secs(24 * 60 * 60)
-        })
-        .map(|(request_id, update)| (request_id.clone(), update.machine_id.clone()))
-        .collect::<Vec<_>>();
-    for (request_id, expired_machine_id) in expired {
-        updates.updates.remove(&request_id);
-        if updates.latest_by_machine.get(&expired_machine_id) == Some(&request_id) {
-            updates.latest_by_machine.remove(&expired_machine_id);
-            updates.latest_status_by_machine.remove(&expired_machine_id);
-        }
-    }
+    updates.forget_expired(now);
+    // Published while the lock is held, so that watchers get snapshots in the order they were stored.
+    let publish = |progress: agent::UpdateRpcdProgress, latest: bool| {
+        let _ = state.update_events.send(ProgressEvent {
+            machine_id: machine_id.to_owned(),
+            progress,
+            latest,
+        });
+    };
+    // The answer to a status poll when nothing was requested. It must not replace a real request.
     if progress.request_id.is_empty() {
-        updates
-            .latest_status_by_machine
-            .insert(machine_id.to_owned(), progress);
-        drop(updates);
-        let _ = state.update_events.send(());
+        publish(progress, true);
         return;
     }
     if let Some(existing) = updates.updates.get(&progress.request_id) {
@@ -2518,12 +2335,12 @@ async fn record_update_progress(
         .get(&progress.request_id)
         .is_none_or(|existing| existing.progress.stage.is_empty());
     let makes_latest = first_snapshot
-        || latest_id
-            .as_deref()
-            .is_none_or(|latest| latest.eq_ignore_ascii_case(&progress.request_id));
-    let snapshot = progress.clone();
+        || latest_id.as_deref().is_none_or(|latest| {
+            latest.eq_ignore_ascii_case(&progress.request_id)
+                || !updates.updates.contains_key(latest)
+        });
     updates.updates.insert(
-        progress.request_id.clone(),
+        &progress.request_id,
         AgentUpdate {
             machine_id: machine_id.to_owned(),
             progress: progress.clone(),
@@ -2533,23 +2350,20 @@ async fn record_update_progress(
     if makes_latest {
         updates
             .latest_by_machine
-            .insert(machine_id.to_owned(), progress.request_id.clone());
-        updates
-            .latest_status_by_machine
-            .insert(machine_id.to_owned(), snapshot.clone());
+            .insert(machine_id, progress.request_id.clone());
     }
     if !progress.stage.eq_ignore_ascii_case("idle") {
-        let pending = updates.pending.get(machine_id).is_some_and(|pending| {
-            pending.ignore_request_id.as_deref() != Some(progress.request_id.as_str())
+        let answers = updates.pending.get(machine_id).is_some_and(|pending| {
+            pending
+                .ignore_request_id
+                .as_deref()
+                .is_none_or(|ignored| !ignored.eq_ignore_ascii_case(&progress.request_id))
         });
-        if pending {
-            if let Some(pending) = updates.pending.remove(machine_id) {
-                let _ = pending.sender.send(snapshot);
-            }
+        if answers && let Some(pending) = updates.pending.remove(machine_id) {
+            let _ = pending.sender.send(progress.clone());
         }
     }
-    drop(updates);
-    let _ = state.update_events.send(());
+    publish(progress, makes_latest);
 }
 
 async fn record_uninstall_progress(
@@ -2559,27 +2373,18 @@ async fn record_uninstall_progress(
 ) {
     let now = SystemTime::now();
     let mut uninstalls = state.uninstall_state.lock().await;
-    let expired = uninstalls
-        .uninstalls
-        .iter()
-        .filter(|(_, u)| {
-            now.duration_since(u.updated).unwrap_or_default() >= Duration::from_secs(24 * 60 * 60)
-        })
-        .map(|(request_id, u)| (request_id.clone(), u.machine_id.clone()))
-        .collect::<Vec<_>>();
-    for (request_id, expired_machine_id) in expired {
-        uninstalls.uninstalls.remove(&request_id);
-        if uninstalls.latest_by_machine.get(&expired_machine_id) == Some(&request_id) {
-            uninstalls.latest_by_machine.remove(&expired_machine_id);
-            uninstalls.latest_status_by_machine.remove(&expired_machine_id);
-        }
-    }
+    uninstalls.forget_expired(now);
+    // Published while the lock is held, so that watchers get snapshots in the order they were stored.
+    let publish = |progress: agent::UninstallRpcdProgress, latest: bool| {
+        let _ = state.uninstall_events.send(ProgressEvent {
+            machine_id: machine_id.to_owned(),
+            progress,
+            latest,
+        });
+    };
+    // The answer to a status poll when nothing was requested. It must not replace a real request.
     if progress.request_id.is_empty() {
-        uninstalls
-            .latest_status_by_machine
-            .insert(machine_id.to_owned(), progress);
-        drop(uninstalls);
-        let _ = state.uninstall_events.send(());
+        publish(progress, true);
         return;
     }
     if let Some(existing) = uninstalls.uninstalls.get(&progress.request_id) {
@@ -2595,12 +2400,12 @@ async fn record_uninstall_progress(
         .get(&progress.request_id)
         .is_none_or(|existing| existing.progress.stage.is_empty());
     let makes_latest = first_snapshot
-        || latest_id
-            .as_deref()
-            .is_none_or(|latest| latest.eq_ignore_ascii_case(&progress.request_id));
-    let snapshot = progress.clone();
+        || latest_id.as_deref().is_none_or(|latest| {
+            latest.eq_ignore_ascii_case(&progress.request_id)
+                || !uninstalls.uninstalls.contains_key(latest)
+        });
     uninstalls.uninstalls.insert(
-        progress.request_id.clone(),
+        &progress.request_id,
         AgentUninstall {
             machine_id: machine_id.to_owned(),
             progress: progress.clone(),
@@ -2610,23 +2415,20 @@ async fn record_uninstall_progress(
     if makes_latest {
         uninstalls
             .latest_by_machine
-            .insert(machine_id.to_owned(), progress.request_id.clone());
-        uninstalls
-            .latest_status_by_machine
-            .insert(machine_id.to_owned(), snapshot.clone());
+            .insert(machine_id, progress.request_id.clone());
     }
     if !progress.stage.eq_ignore_ascii_case("idle") {
-        let pending = uninstalls.pending.get(machine_id).is_some_and(|pending| {
-            pending.ignore_request_id.as_deref() != Some(progress.request_id.as_str())
+        let answers = uninstalls.pending.get(machine_id).is_some_and(|pending| {
+            pending
+                .ignore_request_id
+                .as_deref()
+                .is_none_or(|ignored| !ignored.eq_ignore_ascii_case(&progress.request_id))
         });
-        if pending {
-            if let Some(pending) = uninstalls.pending.remove(machine_id) {
-                let _ = pending.sender.send(snapshot);
-            }
+        if answers && let Some(pending) = uninstalls.pending.remove(machine_id) {
+            let _ = pending.sender.send(progress.clone());
         }
     }
-    drop(uninstalls);
-    let _ = state.uninstall_events.send(());
+    publish(progress, makes_latest);
 }
 
 #[tonic::async_trait]
@@ -2722,6 +2524,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
             boot_time: hello.boot_time,
             metrics_schedule_revision: hello.metrics_schedule_revision,
             alert_settings_revision: hello.alert_settings_revision,
+            test_plan_revision: hello.test_plan_revision,
             utc_offset_minutes: hello.utc_offset_minutes,
             power_source: hello.power_source,
             os_architecture: normalize_agent_architecture(&hello.os_architecture),
@@ -2759,7 +2562,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                 let _ = existing.disconnect.send(true);
             }
             agents.insert(
-                hello.machine_id.clone(),
+                &hello.machine_id,
                 AgentRecord {
                     info,
                     commands: command_tx.clone(),
@@ -2834,6 +2637,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                                 || record.info.cached_app_version != heartbeat.cached_app_version
                                                 || record.info.metrics_schedule_revision != heartbeat.metrics_schedule_revision
                                                 || record.info.alert_settings_revision != heartbeat.alert_settings_revision
+                                                || record.info.test_plan_revision != heartbeat.test_plan_revision
                                                 || record.info.utc_offset_minutes != heartbeat.utc_offset_minutes
                                                 || record.info.power_source != heartbeat.power_source
                                                 || record.info.activity_summary != heartbeat.activity_summary
@@ -2844,6 +2648,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             record.info.cached_app_version = heartbeat.cached_app_version;
                                             record.info.metrics_schedule_revision = heartbeat.metrics_schedule_revision;
                                             record.info.alert_settings_revision = heartbeat.alert_settings_revision;
+                                            record.info.test_plan_revision = heartbeat.test_plan_revision;
                                             record.info.utc_offset_minutes = heartbeat.utc_offset_minutes;
                                             record.info.power_source = heartbeat.power_source;
                                             record.info.activity_summary = heartbeat.activity_summary;
@@ -2878,7 +2683,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             }
                                         } else if !progress.request_id.trim().is_empty() {
                                             launches.insert(
-                                                progress.request_id.clone(),
+                                                &progress.request_id,
                                                 AgentLaunch {
                                                     machine_id: machine_id.clone(),
                                                     progress: progress.clone(),
@@ -2923,11 +2728,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             .into_iter()
                                             .filter(|run| !run.run_id.trim().is_empty() && run.seq > 0)
                                             .take(50)
-                                            .map(|mut run| {
-                                                run.metrics.retain(|m| m.value.is_finite());
-                                                run.metrics.truncate(16);
-                                                run
-                                            })
+                                            .map(trim_run)
                                             .collect::<Vec<_>>();
                                         if !runs.is_empty() {
                                             let _ = state.metrics_events.send(agent::MetricsUpload {
@@ -2947,14 +2748,7 @@ impl agent::agent_hub_server::AgentHub for AgentHubService {
                                             .into_iter()
                                             .filter(|alert| !alert.alert_id.trim().is_empty() && alert.seq > 0 && !alert.kind.trim().is_empty())
                                             .take(50)
-                                            .map(|mut alert| {
-                                                if alert.count < 1 {
-                                                    alert.count = 1;
-                                                }
-                                                alert.source_events.truncate(4);
-                                                alert.related_checks.truncate(4);
-                                                alert
-                                            })
+                                            .map(trim_alert)
                                             .collect::<Vec<_>>();
                                         if !alerts.is_empty() {
                                             let _ = state.alert_events.send(agent::AlertUpload {
@@ -5315,7 +5109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|key| !key.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let require_agent_keys = env::var("ASPNETCORE_ENVIRONMENT")
+    let production = env::var("ASPNETCORE_ENVIRONMENT")
         .or_else(|_| env::var("DOTNET_ENVIRONMENT"))
         .map(|environment| !environment.eq_ignore_ascii_case("development"))
         .unwrap_or(true);
@@ -5399,11 +5193,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         grpc_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         event_log,
         process_metrics: Arc::new(std::sync::Mutex::new(process_metrics)),
-        agents: Arc::new(RwLock::new(HashMap::new())),
+        agents: Arc::new(RwLock::new(CiMap::default())),
         agent_events: tokio::sync::broadcast::channel(128).0,
         agent_connection_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         enrollment_keys,
-        require_agent_keys,
+        require_agent_keys: production,
         admin_key,
         authorization_enabled,
         ticket_authority,
@@ -5413,7 +5207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         group_cache: Arc::new(Mutex::new(HashMap::new())),
         http_client,
         latest_release: Arc::new(RwLock::new(None)),
-        launches: Arc::new(Mutex::new(HashMap::new())),
+        launches: Arc::new(Mutex::new(CiMap::default())),
         launch_events: tokio::sync::broadcast::channel(256).0,
         public_base_url,
         metrics_events: tokio::sync::broadcast::channel(256).0,
@@ -5444,61 +5238,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let grpc_web_cors = || {
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .expose_headers([
-                axum::http::HeaderName::from_static("grpc-status"),
-                axum::http::HeaderName::from_static("grpc-message"),
-                axum::http::HeaderName::from_static("grpc-status-details-bin"),
-            ])
-    };
+    let allowed_origins = http_policy::allowed_origins_from_env();
+    if !allowed_origins.is_empty() {
+        info!(origins = ?allowed_origins, "CORS is limited to the configured origins");
+    }
     let mut grpc_routes_builder = tonic::service::Routes::builder();
+    // Every service reads gzip, as the C# relay does. Only AgentAdmin answers with it (to callers that accept it): its
+    // lists are worth compressing, while session messages are small and would pay for it in latency and memory.
     grpc_routes_builder
         .add_service(WebViewIpcServer::new(WebViewService {
             state: state.clone(),
-        }))
+        }).accept_compressed(CompressionEncoding::Gzip))
         .add_service(BrowserIpcServer::new(BrowserService {
             state: state.clone(),
-        }))
+        }).accept_compressed(CompressionEncoding::Gzip))
         .add_service(ClientIpcServer::new(ClientService {
             state: state.clone(),
-        }))
+        }).accept_compressed(CompressionEncoding::Gzip))
         .add_service(FileWatcherIpcServer::new(FileWatcherService {
             state: state.clone(),
-        }))
+        }).accept_compressed(CompressionEncoding::Gzip))
         .add_service(AppMessageIpcServer::new(AppMessageService {
             state: state.clone(),
-        }))
+        }).accept_compressed(CompressionEncoding::Gzip))
         .add_service(agent::agent_hub_server::AgentHubServer::new(
             AgentHubService {
                 state: state.clone(),
             },
-        ))
+        ).accept_compressed(CompressionEncoding::Gzip))
         .add_service(agent::agent_admin_server::AgentAdminServer::new(
             AgentAdminService {
                 state: state.clone(),
             },
-        ));
+        ).accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip));
     let grpc_router = grpc_routes_builder
         .routes()
         .into_axum_router()
         .layer(tonic_web::GrpcWebLayer::new())
-        .layer(grpc_web_cors());
+        .layer(http_policy::cors_layer(&allowed_origins));
 
     let http_app = Router::new()
         .route(
             "/health",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Body::from("OK"))
-                    .unwrap_or_else(|_| text_response(StatusCode::OK, "OK"))
-            }),
+            get(|| async { "OK" }).layer(http_policy::cors_layer(&allowed_origins)),
         )
         .route("/favicon.ico", get(favicon))
         .route("/voice/client.js", get(voice_script))
@@ -5518,6 +5301,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/", get(|| async { "<html><body><h1>RemoteBlazorWebView</h1><p>Peak Software Consulting, LLC</p><a href=\"https://github.com/budcribar/RemoteBlazorWebView\">Project</a></body></html>" }))
         .with_state(state.clone())
         .merge(grpc_router);
+    // This relay terminates TLS itself, so nothing in front of it adds HSTS.
+    let http_app = if tls_enabled && production {
+        http_app.layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let host = http_policy::request_host(request.uri(), request.headers());
+                let mut response = next.run(request).await;
+                http_policy::add_hsts(host.as_deref(), &mut response);
+                response
+            },
+        ))
+    } else {
+        http_app
+    };
 
     let mut listeners = Vec::new();
     for (index, addr) in bind_addrs.iter().enumerate() {
@@ -7157,6 +6953,351 @@ fn is_benign_stream_disconnect(error: &Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent::agent_admin_server::AgentAdmin;
+
+    fn test_state() -> AppState {
+        AppState {
+            sessions: Default::default(),
+            client_cache: Default::default(),
+            server_cache: Default::default(),
+            cache_timeout: Duration::from_secs(600),
+            client_events: tokio::sync::broadcast::channel(16).0,
+            started: Instant::now(),
+            grpc_public_uri: String::new(),
+            http_requests: Default::default(),
+            grpc_streams: Default::default(),
+            event_log: Default::default(),
+            process_metrics: Arc::new(std::sync::Mutex::new((Instant::now(), process_metrics()))),
+            agents: Default::default(),
+            agent_events: tokio::sync::broadcast::channel(16).0,
+            agent_connection_id: Default::default(),
+            enrollment_keys: Vec::new(),
+            require_agent_keys: false,
+            admin_key: Some("key".into()),
+            authorization_enabled: false,
+            ticket_authority: None,
+            ticket_secret: None,
+            ticket_login_url: None,
+            allow_unregistered_groups: false,
+            group_cache: Default::default(),
+            http_client: reqwest::Client::new(),
+            latest_release: Default::default(),
+            launches: Default::default(),
+            launch_events: tokio::sync::broadcast::channel(16).0,
+            public_base_url: Some("https://relay.example".into()),
+            metrics_events: tokio::sync::broadcast::channel(16).0,
+            alert_events: tokio::sync::broadcast::channel(16).0,
+            actions: Default::default(),
+            update_state: Default::default(),
+            update_events: tokio::sync::broadcast::channel(16).0,
+            uninstall_state: Default::default(),
+            uninstall_events: tokio::sync::broadcast::channel(16).0,
+            tls_enabled: false,
+            ping_interval: Duration::from_secs(30),
+            session_controllers: Default::default(),
+            shutdown_reasons: Default::default(),
+        }
+    }
+
+    /// Adds an online agent and returns the commands sent to it.
+    async fn add_agent(state: &AppState, machine_id: &str) -> mpsc::Receiver<agent::HubCommand> {
+        let (commands, received) = mpsc::channel(16);
+        state.agents.write().await.insert(
+            machine_id,
+            AgentRecord {
+                info: agent::AgentInfo {
+                    machine_id: machine_id.into(),
+                    online: true,
+                    ..Default::default()
+                },
+                commands,
+                token_hash: None,
+                connection_id: 1,
+                disconnect: tokio::sync::watch::channel(false).0,
+            },
+        );
+        received
+    }
+
+    fn admin(state: &AppState) -> AgentAdminService {
+        AgentAdminService {
+            state: state.clone(),
+        }
+    }
+
+    fn admin_request<T>(message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        request
+            .metadata_mut()
+            .insert("x-admin-key", "key".parse().unwrap());
+        request
+    }
+
+    fn update(id: &str, stage: &str) -> agent::UpdateRpcdProgress {
+        agent::UpdateRpcdProgress {
+            request_id: id.into(),
+            stage: stage.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn watch_update(state: &AppState, machine_id: &str, request_id: &str) -> UpdateOutbound {
+        let request = admin_request(agent::UpdateRpcdWatchRequest {
+            machine_id: machine_id.into(),
+            request_id: request_id.into(),
+        });
+        let watch = admin(state).watch_update_rpcd(request).await;
+        watch.expect("the watch opens").into_inner()
+    }
+
+    async fn next_update(watch: &mut UpdateOutbound) -> Option<(String, String)> {
+        tokio::time::timeout(Duration::from_secs(5), watch.next())
+            .await
+            .expect("a snapshot or the end")
+            .map(|progress| {
+                let progress = progress.expect("a snapshot");
+                (progress.request_id, progress.stage)
+            })
+    }
+
+    fn seen(id: &str, stage: &str) -> Option<(String, String)> {
+        Some((id.into(), stage.into()))
+    }
+
+    #[tokio::test]
+    async fn watching_the_latest_update_moves_on_to_a_newer_request() {
+        let state = test_state();
+        let _commands = add_agent(&state, "PC-1").await;
+        record_update_progress(&state, "PC-1", update("first", "downloading")).await;
+        let mut latest = watch_update(&state, "pc-1", "").await;
+        let mut first = watch_update(&state, "pc-1", "FIRST").await;
+        assert_eq!(next_update(&mut latest).await, seen("first", "downloading"));
+        assert_eq!(next_update(&mut first).await, seen("first", "downloading"));
+
+        record_update_progress(&state, "PC-1", update("second", "downloading")).await;
+        record_update_progress(&state, "PC-1", update("first", "failed")).await;
+        record_update_progress(&state, "PC-1", update("second", "succeeded")).await;
+
+        assert_eq!(next_update(&mut latest).await, seen("second", "downloading"));
+        assert_eq!(next_update(&mut latest).await, seen("second", "succeeded"));
+        assert_eq!(next_update(&mut latest).await, None);
+        assert_eq!(next_update(&mut first).await, seen("first", "failed"));
+        assert_eq!(next_update(&mut first).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_idle_status_is_delivered_but_not_kept() {
+        let state = test_state();
+        let mut commands = add_agent(&state, "PC-1").await;
+        let mut watch = watch_update(&state, "PC-1", "").await;
+        assert!(matches!(
+            commands.recv().await.and_then(|command| command.body),
+            Some(agent::hub_command::Body::UpdateRpcdStatus(_))
+        ));
+        record_update_progress(&state, "PC-1", update("", "idle")).await;
+        assert_eq!(next_update(&mut watch).await, seen("", "idle"));
+        assert!(state.update_state.lock().await.stored("PC-1", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_watch_ends_with_too_old_when_the_agent_never_answers() {
+        let state = test_state();
+        let watch = || ProgressWatch {
+            machine_id: "PC-1".into(),
+            request_id: String::new(),
+            initial: None,
+            events: state.update_events.subscribe(),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let silent = watch();
+        // Another computer's update is not an answer.
+        record_update_progress(&state, "PC-2", update("other", "downloading")).await;
+        silent.run(state.clone(), tx, Duration::from_millis(50)).await;
+        let error = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), "This agent cannot install RPCD updates.");
+
+        // Once it has answered, silence is fine.
+        let (tx, mut rx) = mpsc::channel(4);
+        let answered = watch();
+        record_update_progress(&state, "PC-1", update("mine", "downloading")).await;
+        tokio::spawn(answered.run(state.clone(), tx, Duration::from_millis(50)));
+        assert_eq!(rx.recv().await.unwrap().unwrap().request_id, "mine");
+        let more = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        assert!(more.is_err(), "the watch stays open");
+    }
+
+    #[tokio::test]
+    async fn a_watch_that_fell_behind_goes_on_from_the_stored_snapshot() {
+        let state = test_state();
+        let watch = ProgressWatch {
+            machine_id: "PC-1".into(),
+            request_id: String::new(),
+            initial: None,
+            events: state.update_events.subscribe(),
+        };
+        for percent in 0..40 {
+            let mut progress = update("a", "downloading");
+            progress.percent = percent;
+            record_update_progress(&state, "PC-1", progress).await;
+        }
+        record_update_progress(&state, "PC-1", update("a", "succeeded")).await;
+        let (tx, mut rx) = mpsc::channel(64);
+        watch.run(state.clone(), tx, Duration::from_secs(5)).await;
+        assert_eq!(rx.recv().await.unwrap().unwrap().stage, "succeeded");
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_update_whose_caller_gave_up_does_not_block_the_next_one() {
+        let state = test_state();
+        let _commands = add_agent(&state, "PC-1").await;
+        let start = || {
+            let service = admin(&state);
+            let request = admin_request(agent::UpdateRpcdAdminRequest {
+                machine_id: "pc-1".into(),
+                approved: true,
+                ..Default::default()
+            });
+            async move { service.update_rpcd(request).await }
+        };
+        // Dropped without an answer, as when the caller disconnects.
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), start()).await;
+        assert!(gave_up.is_err());
+
+        let next = tokio::spawn(start());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            start().await.unwrap().into_inner().stage,
+            "refused",
+            "one that is still waiting does block"
+        );
+        record_update_progress(&state, "PC-1", update("new", "downloading")).await;
+        assert_eq!(next.await.unwrap().unwrap().into_inner().request_id, "new");
+
+        // Only what reached the computer is in the activity log, under the id it registered with.
+        let cancel = |machine_id: &str| {
+            let service = admin(&state);
+            let request = admin_request(agent::UpdateRpcdWatchRequest {
+                machine_id: machine_id.into(),
+                ..Default::default()
+            });
+            async move { service.cancel_update_rpcd(request).await }
+        };
+        assert!(!cancel("nope").await.unwrap().into_inner().sent);
+        assert!(cancel("pc-1").await.unwrap().into_inner().sent);
+        let mut log = state.actions.subscribe();
+        let logged = std::iter::from_fn(|| log.try_recv().ok())
+            .map(|action| (action.machine_id, action.action))
+            .collect::<Vec<_>>();
+        let expected = [actions::UPDATE_REQUESTED, actions::UPDATE_CANCELLED]
+            .map(|action| ("PC-1".to_owned(), action.to_owned()));
+        assert_eq!(logged, expected);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_computer_is_refused_in_the_reply() {
+        let state = test_state();
+        let service = admin(&state);
+        for (machine_id, error) in [
+            ("nope", "That computer isn't registered with the relay"),
+            (" ", "No computer was chosen"),
+        ] {
+            let start = service
+                .start_session(admin_request(agent::StartSessionRequest {
+                    machine_id: machine_id.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!start.accepted);
+            assert_eq!(start.error, error);
+            let collect = service
+                .collect_metrics(admin_request(agent::CollectMetricsRequest {
+                    machine_id: machine_id.into(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!collect.sent);
+            assert_eq!(collect.error, error);
+            let end = service
+                .end_session(admin_request(agent::EndSessionRequest {
+                    machine_id: machine_id.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                end.outcome,
+                agent::EndSessionOutcome::EndSessionNotFound as i32
+            );
+            service
+                .ack_metrics(admin_request(agent::MetricsAckRequest {
+                    machine_id: machine_id.into(),
+                    through_seq: 1,
+                }))
+                .await
+                .unwrap();
+            let update = service
+                .update_rpcd(admin_request(agent::UpdateRpcdAdminRequest {
+                    machine_id: machine_id.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(update.code(), tonic::Code::NotFound);
+        }
+    }
+
+    #[test]
+    fn uploads_are_trimmed_to_the_limits() {
+        let run = trim_run(agent::MetricsRun {
+            run_id: "r".repeat(100),
+            seq: 7,
+            summary: "é".repeat(400),
+            metrics: vec![
+                agent::MetricValue {
+                    id: " ".into(),
+                    ..Default::default()
+                },
+                agent::MetricValue {
+                    id: "nan".into(),
+                    value: f64::NAN,
+                    ..Default::default()
+                },
+                agent::MetricValue {
+                    id: "ok".into(),
+                    unit: "u".repeat(20),
+                    value: 1.5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!((run.run_id.len(), run.seq), (64, 7));
+        assert_eq!(run.summary.chars().count(), 300);
+        assert_eq!(run.metrics.len(), 1);
+        assert_eq!((run.metrics[0].value, run.metrics[0].unit.len()), (1.5, 16));
+
+        let alert = trim_alert(agent::AgentAlert {
+            count: 0,
+            source_events: (1..=6)
+                .map(|id| agent::AlertSourceEvent {
+                    event_id: id,
+                    ..Default::default()
+                })
+                .collect(),
+            related_checks: ["A", " a ", "", "B"].map(String::from).to_vec(),
+            ..Default::default()
+        });
+        assert_eq!(alert.count, 1);
+        let events = alert.source_events.iter().map(|e| e.event_id);
+        assert_eq!(events.collect::<Vec<_>>(), [3, 4, 5, 6]);
+        assert_eq!(alert.related_checks, ["A", "B"]);
+    }
 
     #[test]
     fn app_message_names_are_printable_ascii_up_to_128() {
