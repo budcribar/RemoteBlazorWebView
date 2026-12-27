@@ -342,6 +342,8 @@ struct AppState {
     sessions: Sessions,
     client_cache: Arc<std::sync::atomic::AtomicBool>,
     server_cache: Arc<std::sync::atomic::AtomicBool>,
+    cache_settings_path: Option<std::path::PathBuf>,
+    cache_settings_lock: Arc<std::sync::Mutex<()>>,
     cache_timeout: Duration,
     client_events: tokio::sync::broadcast::Sender<()>,
     started: std::time::Instant,
@@ -4790,18 +4792,173 @@ impl ClientIpc for ClientService {
             ));
         }
         let request = request.into_inner();
+        let mut changed = false;
         if let Some(enabled) = request.enable_server_cache {
             self.state
                 .server_cache
                 .store(enabled, std::sync::atomic::Ordering::Relaxed);
+            changed = true;
         }
         if let Some(enabled) = request.enable_client_cache {
             self.state
                 .client_cache
                 .store(enabled, std::sync::atomic::Ordering::Relaxed);
+            changed = true;
+        }
+        if changed && let Some(path) = &self.state.cache_settings_path {
+            let _guard = self
+                .state
+                .cache_settings_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let server_enabled = self
+                .state
+                .server_cache
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let client_enabled = self
+                .state
+                .client_cache
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = save_persisted_cache_settings(path, server_enabled, client_enabled) {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to persist relay cache settings"
+                );
+            } else {
+                info!(
+                    path = %path.display(),
+                    server_cache = server_enabled,
+                    client_cache = client_enabled,
+                    "persisted relay cache settings"
+                );
+            }
         }
         Ok(GrpcResponse::new(()))
     }
+}
+
+fn resolve_cache_settings_path_from(
+    explicit: Option<&str>,
+    data_dir: Option<&str>,
+    railway_volume: Option<&str>,
+    default_data_dir_exists: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(raw));
+    }
+    if let Some(dir) = data_dir
+        .or(railway_volume)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(Path::new(dir).join("cache-settings.json"));
+    }
+    if default_data_dir_exists {
+        return Some(std::path::PathBuf::from("/data/cache-settings.json"));
+    }
+    None
+}
+
+fn resolve_cache_settings_path() -> Option<std::path::PathBuf> {
+    let explicit = env::var("REMOTEWEBVIEW_CACHE_SETTINGS_PATH")
+        .or_else(|_| env::var("RemoteFilesOptions__CacheSettingsPath"))
+        .ok();
+    let data_dir = env::var("REMOTEWEBVIEW_DATA_DIR").ok();
+    let railway_volume = env::var("RAILWAY_VOLUME_MOUNT_PATH").ok();
+    resolve_cache_settings_path_from(
+        explicit.as_deref(),
+        data_dir.as_deref(),
+        railway_volume.as_deref(),
+        Path::new("/data").is_dir(),
+    )
+}
+
+fn load_persisted_cache_settings(
+    path: &Path,
+    default_server: bool,
+    default_client: bool,
+) -> (bool, bool) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (default_server, default_client);
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read persisted relay cache settings; using defaults"
+            );
+            return (default_server, default_client);
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to parse persisted relay cache settings; using defaults"
+            );
+            return (default_server, default_client);
+        }
+    };
+    let server = parsed
+        .get("useServerCache")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(default_server);
+    let client = parsed
+        .get("useClientCache")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(default_client);
+    info!(
+        path = %path.display(),
+        server_cache = server,
+        client_cache = client,
+        "loaded persisted relay cache settings"
+    );
+    (server, client)
+}
+
+fn save_persisted_cache_settings(
+    path: &Path,
+    server_cache: bool,
+    client_cache: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::json!({
+        "useServerCache": server_cache,
+        "useClientCache": client_cache,
+    })
+    .to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache-settings.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, payload.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn is_sensitive_cookie(name: &str) -> bool {
@@ -5069,12 +5226,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     let bind_addrs = resolve_bind_addrs(&raw_http_addr)?;
     let primary_http_addr = bind_addrs[0];
-    let client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
+    let env_client_cache = env::var("REMOTEWEBVIEW_USE_CLIENT_CACHE")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let server_cache = env::var("REMOTEWEBVIEW_USE_SERVER_CACHE")
+    let env_server_cache = env::var("REMOTEWEBVIEW_USE_SERVER_CACHE")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let cache_settings_path = resolve_cache_settings_path();
+    let (server_cache, client_cache) = match &cache_settings_path {
+        Some(path) => load_persisted_cache_settings(path, env_server_cache, env_client_cache),
+        None => (env_server_cache, env_client_cache),
+    };
     let cache_timeout = env::var("CACHE_TIMEOUT_SECONDS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -5185,6 +5347,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: Arc::new(RwLock::new(HashMap::new())),
         client_cache: Arc::new(std::sync::atomic::AtomicBool::new(client_cache)),
         server_cache: Arc::new(std::sync::atomic::AtomicBool::new(server_cache)),
+        cache_settings_path,
+        cache_settings_lock: Arc::new(std::sync::Mutex::new(())),
         cache_timeout: Duration::from_secs(cache_timeout),
         client_events: tokio::sync::broadcast::channel(256).0,
         started: std::time::Instant::now(),
@@ -7481,6 +7645,61 @@ mod tests {
 
         let genuine_error = Status::internal("corrupt frame payload");
         assert!(!is_benign_stream_disconnect(&genuine_error));
+    }
+
+    #[test]
+    fn cache_settings_path_resolution_respects_precedence_and_opt_out() {
+        assert_eq!(
+            resolve_cache_settings_path_from(Some("/custom/cache.json"), Some("/data"), Some("/vol"), true),
+            Some(std::path::PathBuf::from("/custom/cache.json"))
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(Some("none"), Some("/data"), Some("/vol"), true),
+            None
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(Some("off"), Some("/data"), Some("/vol"), true),
+            None
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(None, Some("/var/lib/rwv"), Some("/vol"), true),
+            Some(std::path::PathBuf::from("/var/lib/rwv").join("cache-settings.json"))
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(None, None, Some("/vol"), true),
+            Some(std::path::PathBuf::from("/vol").join("cache-settings.json"))
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(None, None, None, true),
+            Some(std::path::PathBuf::from("/data/cache-settings.json"))
+        );
+        assert_eq!(
+            resolve_cache_settings_path_from(None, None, None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_settings_save_and_load_roundtrip_and_fallback() {
+        let dir = env::temp_dir().join(format!("rwv-cache-test-{}", Uuid::new_v4()));
+        let path = dir.join("nested").join("cache-settings.json");
+
+        // Missing file falls back to defaults.
+        assert_eq!(load_persisted_cache_settings(&path, false, true), (false, true));
+
+        // Save creates parent directories and persists both flags.
+        save_persisted_cache_settings(&path, true, false).unwrap();
+        assert_eq!(load_persisted_cache_settings(&path, false, true), (true, false));
+
+        // Overwrite updates persisted values cleanly.
+        save_persisted_cache_settings(&path, false, true).unwrap();
+        assert_eq!(load_persisted_cache_settings(&path, true, false), (false, true));
+
+        // Corrupt JSON falls back to defaults instead of failing.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert_eq!(load_persisted_cache_settings(&path, true, false), (true, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

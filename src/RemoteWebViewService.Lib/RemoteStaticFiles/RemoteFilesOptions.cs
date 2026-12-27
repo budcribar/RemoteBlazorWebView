@@ -18,5 +18,11 @@
         /// If true, the server checks the client's ETag and avoids sending the file if it's unchanged.
         /// </summary>
         public bool UseClientCache { get; set; } = false;
+
+        /// <summary>
+        /// Optional JSON file path used to persist <see cref="UseServerCache"/> and <see cref="UseClientCache"/>
+        /// across server restarts. Set to <c>"none"</c> or <c>"off"</c> to disable persistence.
+        /// </summary>
+        public string? CacheSettingsPath { get; set; }
     }
 }

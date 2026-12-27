@@ -20,7 +20,7 @@ $env:REMOTEWEBVIEW_TLS_KEY_PATH = "$env:TEMP\rbwv-rust-devcert.key"
 
 - **Bind address**: `REMOTEWEBVIEW_HTTP_ADDR` (e.g. `localhost:5001`). When omitted, defaults to `0.0.0.0:$REMOTEWEBVIEW_TLS_PORT` (default `8443`) when TLS or `REMOTEWEBVIEW_TLS_PORT` is set, `0.0.0.0:$PORT` when `PORT` is set, or `127.0.0.1:5001` otherwise.
 - **TLS**: `REMOTEWEBVIEW_TLS_CERT_PATH` + `REMOTEWEBVIEW_TLS_KEY_PATH`, or `REMOTEWEBVIEW_TLS_CERT_PEM` + `REMOTEWEBVIEW_TLS_KEY_PEM` (supports single-line `\n`-escaped env vars).
-- **Caching & files**: `REMOTEWEBVIEW_USE_CLIENT_CACHE`, `REMOTEWEBVIEW_USE_SERVER_CACHE`, `CACHE_TIMEOUT_SECONDS` (default `600`), `REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT`.
+- **Caching & files**: `REMOTEWEBVIEW_USE_CLIENT_CACHE`, `REMOTEWEBVIEW_USE_SERVER_CACHE`, `CACHE_TIMEOUT_SECONDS` (default `600`), `REMOTEWEBVIEW_CACHE_SETTINGS_PATH` (optional JSON file path to persist `SetCache` toggles across restarts; defaults to `$REMOTEWEBVIEW_DATA_DIR/cache-settings.json`, `$RAILWAY_VOLUME_MOUNT_PATH/cache-settings.json`, or `/data/cache-settings.json` when `/data` exists; set to `none` to disable), `REMOTEWEBVIEW_FILEWATCHER_ALLOWED_ROOT`.
 - **Auth & agents**: `Authorization__Provider=RemoteTicket`, `RelayTicket__AuthorityUrl`, `RelayTicket__SigningKey`, `PUBLIC_BASE_URL`, `AGENT_ENROLLMENT_KEYS`, `AGENT_ADMIN_KEY`.
 - **CORS**: `Cors__AllowedOrigins` (a list separated by `,` or `;`, or `Cors__AllowedOrigins__0`, `__1`, ...). When omitted, any origin may call the gRPC-Web services.
 

@@ -197,6 +197,9 @@ namespace PeakSWC.RemoteWebView
                 if (section[nameof(RemoteFilesOptions.RootDirectory)] is { Length: > 0 } root) options.RootDirectory = root;
                 options.UseServerCache = GetBool(section, nameof(RemoteFilesOptions.UseServerCache), options.UseServerCache);
                 options.UseClientCache = GetBool(section, nameof(RemoteFilesOptions.UseClientCache), options.UseClientCache);
+                options.CacheSettingsPath = RemoteFilesCacheSettingsStore.ResolvePathFromEnvironment(
+                    section[nameof(RemoteFilesOptions.CacheSettingsPath)]);
+                RemoteFilesCacheSettingsStore.ApplyPersisted(options);
             });
 
             // Register RemoteFilesOptions as a singleton for direct access if needed

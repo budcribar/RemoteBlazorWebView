@@ -102,17 +102,24 @@ namespace PeakSWC.RemoteWebView
         {
             await RequireOperator(context).ConfigureAwait(false);
 
+            bool changed = false;
             if (request.EnableServerCache != null)
             {
                 filesOptions.UseServerCache = request.EnableServerCache.Value;
                 Console.WriteLine($"Server cache enabled = {request.EnableServerCache.Value}");
+                changed = true;
             }
-           
 
             if (request.EnableClientCache != null)
             {
                 filesOptions.UseClientCache = request.EnableClientCache.Value;
                 Console.WriteLine($"Client cache enabled = {request.EnableClientCache.Value}");
+                changed = true;
+            }
+
+            if (changed)
+            {
+                RemoteFilesCacheSettingsStore.TrySave(filesOptions, logger);
             }
 
             return new Empty();
