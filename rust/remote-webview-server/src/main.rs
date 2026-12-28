@@ -1966,6 +1966,36 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             try_send_agent_command(&self.state, &request.machine_id, access.group_scope.as_deref(), command).await,
         ))
     }
+
+    async fn sync_shop_config(
+        &self,
+        request: Request<agent::SyncShopConfigRequest>,
+    ) -> Result<GrpcResponse<agent::SyncShopConfigResponse>, Status> {
+        let access = authorize_agent_admin(&self.state, request.metadata(), true).await?;
+        let revision = request.into_inner().test_plan_revision;
+        let command = agent::HubCommand {
+            body: Some(agent::hub_command::Body::SyncShopConfig(
+                agent::SyncShopConfigCommand {
+                    test_plan_revision: revision,
+                },
+            )),
+        };
+        let group_scope = access.group_scope.as_deref();
+        let agents = self.state.agents.read().await;
+        let mut notified: i32 = 0;
+        for record in agents.values() {
+            if !record.info.online {
+                continue;
+            }
+            if !group_scope.is_none_or(|group| record.info.group.eq_ignore_ascii_case(group)) {
+                continue;
+            }
+            if record.commands.try_send(command.clone()).is_ok() {
+                notified += 1;
+            }
+        }
+        Ok(GrpcResponse::new(agent::SyncShopConfigResponse { notified }))
+    }
     async fn watch_alerts(
         &self,
         request: Request<()>,
