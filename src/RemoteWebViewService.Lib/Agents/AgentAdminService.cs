@@ -111,6 +111,16 @@ namespace PeakSWC.RemoteWebView.Agents
             return new MetricsCommandResponse { Sent = sent, Error = sent ? string.Empty : error };
         }
 
+        public override async Task<SyncShopConfigResponse> SyncShopConfig(SyncShopConfigRequest request, ServerCallContext context)
+        {
+            var access = await RequireAccessAsync(context).ConfigureAwait(false);
+            RequireMutation(access, context);
+            int notified = registry.SyncShopConfig(request.TestPlanRevision, access.GroupScope);
+            if (notified > 0)
+                AgentEvents.Info(logger, Category, $"Shop config sync pushed to {notified} online computer(s) (test plan v{request.TestPlanRevision})");
+            return new SyncShopConfigResponse { Notified = notified };
+        }
+
         public override async Task WatchAlerts(Empty request, IServerStreamWriter<AlertUpload> responseStream, ServerCallContext context)
         {
             var access = await RequireAccessAsync(context).ConfigureAwait(false);

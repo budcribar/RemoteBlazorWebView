@@ -138,7 +138,12 @@ message HubCommand {
     UninstallRpcdStatusCommand uninstall_rpcd_status = 15; // poll the latest uninstall, or the one named by request_id
     CancelUninstallRpcdCommand cancel_uninstall_rpcd = 16; // stop an uninstall that is still waiting for the PC to be free
     UseRecordingCommand use_recording = 17;          // a simulated PC: download this recording and play it from now on
+    SyncShopConfigCommand sync_shop_config = 18;     // shop test defaults or branding changed; pull /api/shops/{group}/branding now
   }
+}
+
+message SyncShopConfigCommand {
+  int64 test_plan_revision = 1;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -423,6 +428,8 @@ service AgentAdmin {
   rpc CollectMetrics(CollectMetricsRequest) returns (MetricsCommandResponse);
   // A simulated computer plays another recording (UseRecordingCommand). sent=false when it is offline or isn't simulated.
   rpc UseRecording(UseRecordingRequest) returns (MetricsCommandResponse);
+  // Nudges every online computer in the caller's shop to pull /api/shops/{group}/branding right away (test defaults or branding changed).
+  rpc SyncShopConfig(SyncShopConfigRequest) returns (SyncShopConfigResponse);
   // Alerts as agents upload them, for the computers the caller may see. As with metrics, nothing is kept on the relay: an alert
   // stays in the agent's outbox until AckAlerts.
   rpc WatchAlerts(google.protobuf.Empty) returns (stream AlertUpload);
@@ -500,6 +507,14 @@ message UseRecordingRequest {
   string download_url = 2;
   string sha256 = 3;
   string name = 4;
+}
+
+message SyncShopConfigRequest {
+  int64 test_plan_revision = 1;
+}
+
+message SyncShopConfigResponse {
+  int32 notified = 1;
 }
 
 // The answer to a command sent to one agent (metrics and alerts both use it).

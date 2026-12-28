@@ -172,6 +172,32 @@ namespace PeakSWC.RemoteWebView.Agents
             return sent;
         }
 
+        /// <summary>
+        /// Nudges every online agent in <paramref name="groupScope"/> (or all online agents when unscoped) to pull
+        /// the shop's updated test defaults / branding right away instead of waiting for the 15-minute poll.
+        /// </summary>
+        public int SyncShopConfig(long testPlanRevision, string? groupScope)
+        {
+            lock (gate)
+            {
+                int notified = 0;
+                foreach (var entry in agents.Values)
+                {
+                    if (!entry.Online || entry.ConnectionId == 0)
+                        continue;
+                    if (!string.IsNullOrEmpty(groupScope)
+                        && !string.Equals(entry.Group, groupScope, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (entry.Commands.Writer.TryWrite(new HubCommand
+                    {
+                        SyncShopConfig = new SyncShopConfigCommand { TestPlanRevision = testPlanRevision }
+                    }))
+                        notified++;
+                }
+                return notified;
+            }
+        }
+
         private bool SendIfOnline(string machineId, string? groupScope, HubCommand command, out string error)
         {
             lock (gate)
