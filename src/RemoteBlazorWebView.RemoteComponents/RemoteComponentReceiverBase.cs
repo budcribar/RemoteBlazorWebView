@@ -33,6 +33,15 @@ public abstract class RemoteComponentReceiverBase(RemoteComponentConnection conn
         _ = Task.Run(() => Connection.RunAsync(OnMessageAsync));
     }
 
+    /// <summary>
+    /// Reads several contract values that belong together: <paramref name="read"/> runs while no message is being applied, so
+    /// all of them come from the same update. Keep it short, e.g. <c>state.ReadTogether(() => (state.Label, state.Level))</c>.
+    /// </summary>
+    public T ReadTogether<T>(Func<T> read)
+    {
+        lock (SyncRoot) return read();
+    }
+
     /// <summary>Applies one message (what <see cref="Start"/> does for each line); public for tests.</summary>
     public Task OnMessageAsync(RemoteComponentMessage message)
     {

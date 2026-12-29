@@ -6,7 +6,7 @@ namespace RemoteBlazorWebView.RemoteComponents.Tests;
 public class ReceiverThreadSafetyTests
 {
     [Fact]
-    public async Task Relay11_Concurrent_OnMessageAsync_and_property_reads_never_observe_half_applied_batch()
+    public async Task Relay11_Concurrent_OnMessageAsync_and_ReadTogether_never_observe_half_applied_batch()
     {
         await using var wire = new Wire();
         var receiver = new GaugeReceiver(wire.Child);
@@ -45,11 +45,8 @@ public class ReceiverThreadSafetyTests
         {
             while (!cts.IsCancellationRequested)
             {
-                var label = contract.Label;
-                var level = contract.Level;
-                Assert.NotNull(label);
-                Assert.NotNull(level);
-                Assert.StartsWith("v", label);
+                var (label, level) = receiver.ReadTogether(() => (contract.Label, contract.Level));
+                Assert.Equal($"v{level}", label);
             }
         });
 

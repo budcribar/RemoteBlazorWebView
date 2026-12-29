@@ -209,31 +209,8 @@ namespace PeakSWC.RemoteWebView
         /// </summary>
         private async Task OnConnectionClosed(ServiceState serviceState, string id, string clientId, Exception? ex)
         {
-            // Decided under the control-change lock: a hand-off in progress finishes first, so this sees who really
-            // holds control now (the leaver may just have been given it, or just have given it away).
-            await serviceState.BrowserIPC.ControlChange.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            try
-            {
-                if (serviceState.PrimaryClientId != clientId)
-                {
-                    // A mirror (or already-demoted connection) left; the session continues. Refresh the roster, dropping
-                    // the leaver, which may not have been removed from the observer set yet.
-                    serviceState.IPC.BroadcastParticipants(serviceState.OwnerClientId, serviceState.PrimaryClientId, excludeClientId: clientId);
-                    return;
-                }
-
-                var owner = serviceState.OwnerClientId;
-                if (!string.IsNullOrEmpty(owner) && owner != clientId && serviceState.IPC.HasConnection(owner))
-                {
-                    await PromoteAsync(serviceState, owner, excludeClientId: clientId).ConfigureAwait(false);
-                    logger.LogInformation("Controlling connection {ClientId} left; control reverted to owner {Owner}. Id: {Id}", clientId, owner, id);
-                    return;
-                }
-            }
-            finally
-            {
-                serviceState.BrowserIPC.ControlChange.Release();
-            }
+            if (await SessionContinuesAsync(serviceState, id, clientId).ConfigureAwait(false))
+                return;
 
             if (serviceState.Token.IsCancellationRequested || Volatile.Read(ref serviceState.RestartRequested) != 0)
                 return;
@@ -263,9 +240,48 @@ namespace PeakSWC.RemoteWebView
             if (serviceState.Token.IsCancellationRequested || Volatile.Read(ref serviceState.RestartRequested) != 0)
                 return;
 
+            // The owner may have connected, and been given control, during the wait.
+            if (await SessionContinuesAsync(serviceState, id, clientId).ConfigureAwait(false))
+                return;
+
             var ownerNote = string.IsNullOrEmpty(serviceState.OwnerClientId) ? "no owner" : $"owner {serviceState.OwnerClientId} not attached";
             await shutdownService.Shutdown(id, serviceState, ex is null ? SessionEndReason.ControllerLeft : SessionEndReason.ControllerFailed, ex,
                 $"controlling browser {clientId} left; {ownerNote}").ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Whether the session goes on without a connection that closed: someone else holds control, or the attached owner is
+        /// given it back here.
+        /// </summary>
+        private async Task<bool> SessionContinuesAsync(ServiceState serviceState, string id, string clientId)
+        {
+            // Decided under the control-change lock: a hand-off in progress finishes first, so this sees who really
+            // holds control now (the leaver may just have been given it, or just have given it away).
+            await serviceState.BrowserIPC.ControlChange.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (serviceState.PrimaryClientId != clientId)
+                {
+                    // A mirror (or already-demoted connection) left; the session continues. Refresh the roster, dropping
+                    // the leaver, which may not have been removed from the observer set yet.
+                    serviceState.IPC.BroadcastParticipants(serviceState.OwnerClientId, serviceState.PrimaryClientId, excludeClientId: clientId);
+                    return true;
+                }
+
+                var owner = serviceState.OwnerClientId;
+                if (!string.IsNullOrEmpty(owner) && owner != clientId && serviceState.IPC.HasConnection(owner))
+                {
+                    await PromoteAsync(serviceState, owner, excludeClientId: clientId).ConfigureAwait(false);
+                    logger.LogInformation("Controlling connection {ClientId} left; control reverted to owner {Owner}. Id: {Id}", clientId, owner, id);
+                    return true;
+                }
+            }
+            finally
+            {
+                serviceState.BrowserIPC.ControlChange.Release();
+            }
+
+            return false;
         }
 
         /// <summary>

@@ -26,8 +26,8 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 var serviceStateChannel = context.RequestServices.GetRequiredService<ConcurrentDictionary<string, Channel<string>>>();
 
                 ServiceState? serviceState = null;
-                bool claimedInUse = false;
-                bool claimedOwnerHoldsApp = false;
+                bool claimedApp = false;
+                bool claimedOwner = false;
                 try
                 {
                     serviceState = await serviceStateTaskSource.Task.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
@@ -79,33 +79,28 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     string lockedByUser = "";
                     lock (serviceState.PageStateLock)
                     {
-                        if (serviceState.InUse)
-                        {
-                            if (!keyedOwner)
-                            {
-                                lockedByUser = serviceState.User;
-                            }
-                            else if (ownerPage && !serviceState.OwnerHoldsApp)
-                            {
-                                serviceState.OwnerHoldsApp = true;
-                                claimedOwnerHoldsApp = true;
-                            }
-                        }
+                        if (serviceState.InUse && !keyedOwner)
+                            lockedByUser = serviceState.User;
                         else
                         {
-                            serviceState.Cookies = context.Request.Cookies;
-                            serviceState.InUse = true;
-                            serviceState.User = context.User.GetUserDisplayName() ?? "";
-                            claimedInUse = true;
-                            if (ownerPage && !serviceState.OwnerHoldsApp)
+                            if (!serviceState.InUse)
+                            {
+                                serviceState.Cookies = context.Request.Cookies;
+                                serviceState.User = context.User.GetUserDisplayName() ?? "";
+                                serviceState.InUse = true;
+                            }
+                            serviceState.AppPageClaims++;
+                            claimedApp = true;
+                            if (ownerPage)
                             {
                                 serviceState.OwnerHoldsApp = true;
-                                claimedOwnerHoldsApp = true;
+                                serviceState.OwnerPageClaims++;
+                                claimedOwner = true;
                             }
                         }
                     }
 
-                    if (!claimedInUse && !keyedOwner)
+                    if (!claimedApp)
                     {
                         LogPageRequest(context, guid, serviceState, $"locked (in use by {lockedByUser})");
                         context.Response.StatusCode = StatusCodes.Status409Conflict; // Conflict
@@ -144,19 +139,20 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 catch(Exception)
                 {
                     LogPageRequest(context, guid, serviceState, serviceState == null ? "no app registered this id in time" : "failed");
-                    // Only roll back the flags claimed by this request.
-                    if (claimedInUse || claimedOwnerHoldsApp)
+                    // Give up this request's claim. The page is free again only when no other request holds it: the owner may
+                    // have come in while this one was failing.
+                    if (claimedApp)
                     {
                         var state = serviceState!;
                         lock (state.PageStateLock)
                         {
-                            if (claimedInUse)
+                            if (--state.AppPageClaims == 0)
                             {
                                 state.InUse = false;
                                 state.Cookies = null;
                                 state.User = "";
                             }
-                            if (claimedOwnerHoldsApp)
+                            if (claimedOwner && --state.OwnerPageClaims == 0)
                                 state.OwnerHoldsApp = false;
                         }
                     }

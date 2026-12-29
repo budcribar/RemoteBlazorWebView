@@ -17,6 +17,11 @@ namespace PeakSWC.RemoteWebView
         /// <summary>Synchronizes page claim/refresh state transitions (<see cref="InUse"/>, <see cref="Cookies"/>, <see cref="User"/>, <see cref="OwnerHoldsApp"/>, <see cref="Refresh"/>, <see cref="OwnerPageServed"/>).</summary>
         internal object PageStateLock { get; } = new();
 
+        /// <summary>Requests that took the /app page and have not failed, under <see cref="PageStateLock"/> (Endpoints.Start).</summary>
+        internal int AppPageClaims;
+        /// <summary>The same, for the owner's own page only.</summary>
+        internal int OwnerPageClaims;
+
         private volatile IRequestCookieCollection? _cookies;
         public IRequestCookieCollection? Cookies { get => _cookies; set => _cookies = value; }
         private ReasonedCancellationTokenSource? CancellationTokenSource { get; set; }
@@ -53,14 +58,14 @@ namespace PeakSWC.RemoteWebView
         // still promoted so the user starts in control, but only once - later owner reconnects do not grab control back.
         public bool OwnerControlInitialized { get; set; }
 
-        /// <summary>The owner's own surface opened the controlling /app page (?role=owner); remote users join at /mirror.</summary>
         private volatile bool _ownerHoldsApp;
+        /// <summary>The owner's own surface opened the controlling /app page (?role=owner); remote users join at /mirror.</summary>
         public bool OwnerHoldsApp { get => _ownerHoldsApp; set => _ownerHoldsApp = value; }
+        private volatile bool _ownerPageServed;
         /// <summary>
         /// The owner's own surface has been given the app's page once. Its first load of /{id} is never a refresh, even when
         /// another browser loaded the page before it (Endpoints.ServesPage); a later load is.
         /// </summary>
-        private volatile bool _ownerPageServed;
         public bool OwnerPageServed { get => _ownerPageServed; set => _ownerPageServed = value; }
         /// <summary>Set (to 1) by the first accepted restart request, so pressing Restart twice restarts once.</summary>
         public int RestartRequested;

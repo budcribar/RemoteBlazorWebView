@@ -27,9 +27,6 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 var serviceStateTaskSource = pending.Source;
 
                 ServiceState? serviceState = null;
-                bool claimedRefresh = false;
-                bool claimedOwnerPageServed = false;
-                bool pageServed = false;
                 try
                 {
                     // Wait for the task to be completed or time out using the extension method
@@ -62,39 +59,11 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     }
 
                     // The first load serves the page; a later one is a refresh (the app restarts), except the owner's first.
-                    // Atomically claim the page-serve slot under PageStateLock before streaming.
-                    bool hasOwnerCookie = OwnerAccess.HasOwnerCookie(context, serviceState);
-                    bool servePage;
-                    bool wasAlreadyRefreshed;
-                    lock (serviceState.PageStateLock)
+                    // The page counts as served only once it has been sent: a reload while the first load is still on its way
+                    // is given the page too (it must not restart the app), and a load that fails leaves nothing to undo.
+                    if (ServesPage(serviceState, context))
                     {
-                        wasAlreadyRefreshed = serviceState.Refresh;
-                        if (!serviceState.Refresh)
-                        {
-                            servePage = true;
-                            serviceState.Refresh = true;
-                            claimedRefresh = true;
-                            if (hasOwnerCookie && !serviceState.OwnerPageServed)
-                            {
-                                serviceState.OwnerPageServed = true;
-                                claimedOwnerPageServed = true;
-                            }
-                        }
-                        else if (hasOwnerCookie && !serviceState.OwnerPageServed)
-                        {
-                            servePage = true;
-                            serviceState.OwnerPageServed = true;
-                            claimedOwnerPageServed = true;
-                        }
-                        else
-                        {
-                            servePage = false;
-                        }
-                    }
-
-                    if (servePage)
-                    {
-                        LogPageRequest(context, guid.ToString(), serviceState, wasAlreadyRefreshed ? "served the page (the owner's first load)" : "served the page (first load)");
+                        LogPageRequest(context, guid.ToString(), serviceState, serviceState.Refresh ? "served the page (the owner's first load)" : "served the page (first load)");
                         // Retrieve and stream the home HTML file
                         var rfr = context.RequestServices.GetRequiredService<RemoteFileResolver>();
                         var fileInfo = await rfr.GetFileMetaDataAsync(guid.ToString(), serviceState.HtmlHostPath).ConfigureAwait(false);
@@ -106,13 +75,6 @@ namespace PeakSWC.RemoteWebView.EndPoints
 
                         if ((HttpStatusCode)fileInfo.StatusCode != HttpStatusCode.OK)
                         {
-                            lock (serviceState.PageStateLock)
-                            {
-                                if (claimedRefresh) serviceState.Refresh = false;
-                                if (claimedOwnerPageServed) serviceState.OwnerPageServed = false;
-                            }
-                            claimedRefresh = false;
-                            claimedOwnerPageServed = false;
                             await context.Response.WriteAsync($"File not found {serviceState.HtmlHostPath}").ConfigureAwait(false);
                             return;
                         }
@@ -122,7 +84,13 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         var voiceKey = serviceState.Voice?.TakeControllerPage(context, guid.ToString());
                         using Stream stream = fileStream.Stream;
                         await stream.CopyToAsync(context.Response.Body).ConfigureAwait(false);
-                        pageServed = true;
+                        bool ownerPage = OwnerAccess.HasOwnerCookie(context, serviceState);
+                        lock (serviceState.PageStateLock)
+                        {
+                            serviceState.Refresh = true;
+                            if (ownerPage)
+                                serviceState.OwnerPageServed = true;
+                        }
                         if (voiceKey is not null)
                             await context.Response.WriteAsync(VoiceRoom.ControllerScript(guid, voiceKey)).ConfigureAwait(false);
                     }
@@ -162,14 +130,6 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 }
                 catch (Exception)
                 {
-                    if (!pageServed && serviceState != null && (claimedRefresh || claimedOwnerPageServed))
-                    {
-                        lock (serviceState.PageStateLock)
-                        {
-                            if (claimedRefresh) serviceState.Refresh = false;
-                            if (claimedOwnerPageServed) serviceState.OwnerPageServed = false;
-                        }
-                    }
                     LogPageRequest(context, guid.ToString(), serviceState, serviceState == null ? "no app registered this id in time" : "failed");
                     if (!context.Response.HasStarted)
                     {
@@ -177,6 +137,8 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         context.Response.ContentType = "text/html";
                         await context.Response.WriteAsync(RestartFailedPage.Html(guid.ToString(), true)).ConfigureAwait(false);
                     }
+                    else
+                        context.Abort(); // part of the page is out: a normal end would make it look complete
                     return;
                 }
                

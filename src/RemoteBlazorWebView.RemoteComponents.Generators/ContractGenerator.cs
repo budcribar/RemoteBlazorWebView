@@ -47,7 +47,7 @@ namespace PeakSWC.RemoteBlazorWebView.RemoteComponents.Generators
             "Session", "Problem", "GetContractValues", "OnCallAsync", "ReadArg", "BuildRenderTree", "OnParametersSet",
             "OnParametersSetAsync", "OnInitialized", "OnInitializedAsync", "OnAfterRender", "OnAfterRenderAsync",
             "SetParametersAsync", "StateHasChanged", "ShouldRender", "InvokeAsync", "DisposeAsync",
-            "Connection", "Changed", "HasValues", "BadValue", "Start", "OnMessageAsync", "Apply", "SendCallAsync", "Read", "SyncRoot",
+            "Connection", "Changed", "HasValues", "BadValue", "Start", "OnMessageAsync", "Apply", "SendCallAsync", "Read", "ReadTogether", "SyncRoot",
             "Equals", "GetHashCode", "GetType", "ToString", "MemberwiseClone",
         };
 
