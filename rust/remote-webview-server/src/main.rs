@@ -84,6 +84,8 @@ type ActionsOutbound =
 // can flag the session for restart. Keep that handoff short so a real browser
 // disconnect still shuts the app down promptly.
 const PRIMARY_STREAM_RESTART_HANDOFF: Duration = Duration::from_secs(2);
+/// How long a session that ends waits for its app to take the "shutdown:" message.
+const SHUTDOWN_NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct BrowserClient {
     key: String,
@@ -414,6 +416,7 @@ struct AgentUpdate {
 }
 
 struct PendingUpdateAck {
+    request_id: String,
     ignore_request_id: Option<String>,
     sender: oneshot::Sender<agent::UpdateRpcdProgress>,
 }
@@ -426,6 +429,16 @@ struct AgentUpdateState {
 }
 
 impl AgentUpdateState {
+    fn remove_pending_if(&mut self, machine_id: &str, request_id: &str) {
+        if self
+            .pending
+            .get(machine_id)
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            self.pending.remove(machine_id);
+        }
+    }
+
     /// The stored snapshot of one request, or of the computer's latest when `request_id` is empty.
     fn stored(&self, machine_id: &str, request_id: &str) -> Option<&agent::UpdateRpcdProgress> {
         let id = if request_id.is_empty() {
@@ -465,6 +478,7 @@ struct AgentUninstall {
 }
 
 struct PendingUninstallAck {
+    request_id: String,
     ignore_request_id: Option<String>,
     sender: oneshot::Sender<agent::UninstallRpcdProgress>,
 }
@@ -477,6 +491,16 @@ struct AgentUninstallState {
 }
 
 impl AgentUninstallState {
+    fn remove_pending_if(&mut self, machine_id: &str, request_id: &str) {
+        if self
+            .pending
+            .get(machine_id)
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            self.pending.remove(machine_id);
+        }
+    }
+
     /// The stored snapshot of one request, or of the computer's latest when `request_id` is empty.
     fn stored(&self, machine_id: &str, request_id: &str) -> Option<&agent::UninstallRpcdProgress> {
         let id = if request_id.is_empty() {
@@ -1085,20 +1109,6 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 "PUBLIC_BASE_URL must be configured to start an agent session",
             ));
         };
-        {
-            let launches = self.state.launches.lock().await;
-            let already_starting = launches.values().any(|launch| {
-                launch.machine_id.eq_ignore_ascii_case(&request.machine_id)
-                    && !launch_watch_terminal(launch.progress.stage)
-                    && SystemTime::now()
-                        .duration_since(launch.updated)
-                        .unwrap_or_default()
-                        < Duration::from_secs(180)
-            });
-            if already_starting {
-                return refuse("A start is already in progress for that computer");
-            }
-        }
         let require_consent = !admin_key_valid || !request.unattended || info.consent_ceiling != 1;
         let request_id = Uuid::new_v4().to_string();
         let session_id = Uuid::new_v4().to_string();
@@ -1126,24 +1136,36 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             hidden,
             conditions: if hidden { conditions } else { None },
         };
-        let mut launches = self.state.launches.lock().await;
-        launches.insert(
-            &request_id,
-            AgentLaunch {
-                machine_id: info.machine_id,
-                progress: agent::LaunchProgress {
-                    request_id: request_id.clone(),
-                    stage: agent::LaunchStage::StageQueued as i32,
-                    detail: "Sent to the computer".into(),
-                    session_id: session_id.clone(),
-                    percent: 0,
+        {
+            let mut launches = self.state.launches.lock().await;
+            let already_starting = launches.values().any(|launch| {
+                launch.machine_id.eq_ignore_ascii_case(&request.machine_id)
+                    && !launch_watch_terminal(launch.progress.stage)
+                    && SystemTime::now()
+                        .duration_since(launch.updated)
+                        .unwrap_or_default()
+                        < Duration::from_secs(180)
+            });
+            if already_starting {
+                return refuse("A start is already in progress for that computer");
+            }
+            launches.insert(
+                &request_id,
+                AgentLaunch {
+                    machine_id: info.machine_id,
+                    progress: agent::LaunchProgress {
+                        request_id: request_id.clone(),
+                        stage: agent::LaunchStage::StageQueued as i32,
+                        detail: "Sent to the computer".into(),
+                        session_id: session_id.clone(),
+                        percent: 0,
+                    },
+                    updated: SystemTime::now(),
+                    started_by: caller.user_id.clone(),
+                    requester: requester.clone(),
                 },
-                updated: SystemTime::now(),
-                started_by: caller.user_id.clone(),
-                requester: requester.clone(),
-            },
-        );
-        drop(launches);
+            );
+        }
         if !caller.user_id.is_empty() {
             let mut controllers = self.state.session_controllers.lock().await;
             let now = Instant::now();
@@ -1440,6 +1462,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         }
         let machine_id = info.machine_id;
         let machine_name = info.machine_name;
+        let request_id = Uuid::new_v4().to_string();
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let mut updates = self.state.update_state.lock().await;
@@ -1461,6 +1484,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             updates.pending.insert(
                 &machine_id,
                 PendingUpdateAck {
+                    request_id: request_id.clone(),
                     ignore_request_id,
                     sender: ack_tx,
                 },
@@ -1469,7 +1493,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let command = agent::HubCommand {
             body: Some(agent::hub_command::Body::UpdateRpcd(
                 agent::UpdateRpcdCommand {
-                    request_id: Uuid::new_v4().to_string(),
+                    request_id: request_id.clone(),
                     channel: request.channel.trim().into(),
                     version: request.version.trim().into(),
                     approved: request.approved,
@@ -1482,8 +1506,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 .update_state
                 .lock()
                 .await
-                .pending
-                .remove(&machine_id);
+                .remove_pending_if(&machine_id, &request_id);
             return Err(Status::failed_precondition("That computer is offline"));
         }
         match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
@@ -1510,8 +1533,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     .update_state
                     .lock()
                     .await
-                    .pending
-                    .remove(&machine_id);
+                    .remove_pending_if(&machine_id, &request_id);
                 tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD update command was not acknowledged");
                 Err(Status::failed_precondition(
                     agent::UpdateRpcdProgress::TOO_OLD_ERROR,
@@ -1643,6 +1665,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         }
         let machine_id = info.machine_id;
         let machine_name = info.machine_name;
+        let request_id = Uuid::new_v4().to_string();
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let mut uninstalls = self.state.uninstall_state.lock().await;
@@ -1667,6 +1690,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
             uninstalls.pending.insert(
                 &machine_id,
                 PendingUninstallAck {
+                    request_id: request_id.clone(),
                     ignore_request_id,
                     sender: ack_tx,
                 },
@@ -1675,7 +1699,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
         let command = agent::HubCommand {
             body: Some(agent::hub_command::Body::UninstallRpcd(
                 agent::UninstallRpcdCommand {
-                    request_id: Uuid::new_v4().to_string(),
+                    request_id: request_id.clone(),
                     remove_app: request.remove_app,
                     remove_agent: request.remove_agent,
                     remove_saved_state: request.remove_saved_state,
@@ -1689,8 +1713,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                 .uninstall_state
                 .lock()
                 .await
-                .pending
-                .remove(&machine_id);
+                .remove_pending_if(&machine_id, &request_id);
             return Err(Status::failed_precondition("That computer is offline"));
         }
         match tokio::time::timeout(AGENT_ACK_TIMEOUT, ack_rx).await {
@@ -1722,8 +1745,7 @@ impl agent::agent_admin_server::AgentAdmin for AgentAdminService {
                     .uninstall_state
                     .lock()
                     .await
-                    .pending
-                    .remove(&machine_id);
+                    .remove_pending_if(&machine_id, &request_id);
                 tracing::warn!(machine_id = %machine_id, machine_name = %machine_name, "RPCD uninstall command was not acknowledged");
                 Err(Status::failed_precondition(
                     agent::UninstallRpcdProgress::TOO_OLD_ERROR,
@@ -2884,24 +2906,35 @@ async fn shutdown_session_inner(
             sessions.remove(id)
         }
     };
-    if let Some(session) = removed {
-        record_shutdown_reason(state, id, reason).await;
+    let Some(session) = removed else {
+        return;
+    };
+    // In a task of its own: a caller that hangs up part way (the app does, as it exits) must not leave the session
+    // half closed. It is already out of the list, so no later shutdown would finish the job.
+    let state = state.clone();
+    let id = id.to_owned();
+    let reason = reason.to_owned();
+    let _ = tokio::spawn(async move {
+        record_shutdown_reason(&state, &id, &reason).await;
         if !session
             .restart_requested
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            let _ = session
-                .create_tx
-                .send(Ok(WebMessageResponse {
+            // Bounded: an app that no longer reads its messages must not keep the browsers waiting.
+            let _ = tokio::time::timeout(
+                SHUTDOWN_NOTICE_TIMEOUT,
+                session.create_tx.send(Ok(WebMessageResponse {
                     response: "shutdown:".into(),
                     url: String::new(),
                     cookies: String::new(),
-                }))
-                .await;
+                })),
+            )
+            .await;
         }
-        let _ = session.closed_tx.send(true);
+        let _ = session.closed_tx.send_replace(true);
         let _ = state.client_events.send(());
-    }
+    })
+    .await;
 }
 
 async fn fail_launches_on_disconnect(state: &AppState, machine_id: &str) {
@@ -3213,6 +3246,7 @@ impl WebViewIpc for WebViewService {
                 },
             )]))));
         }
+        let mut group_session_limit: Option<i64> = None;
         if self.state.authorization_enabled {
             let active_count = self
                 .state
@@ -3261,6 +3295,9 @@ impl WebViewIpc for WebViewService {
                             cookies: String::new(),
                         },
                     )]))));
+                }
+                Ok(Some(info)) if info.active => {
+                    group_session_limit = Some(i64::from(info.max_concurrent_sessions));
                 }
                 _ => {}
             }
@@ -3326,6 +3363,7 @@ impl WebViewIpc for WebViewService {
         {
             let mut sessions = self.state.sessions.write().await;
             if sessions.contains_key(&id) {
+                drop(sessions);
                 let _ = tx
                     .send(Ok(WebMessageResponse {
                         response: "createFailed:".into(),
@@ -3334,6 +3372,23 @@ impl WebViewIpc for WebViewService {
                     }))
                     .await;
                 return Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))));
+            }
+            if let Some(limit) = group_session_limit {
+                let active_count = sessions
+                    .values()
+                    .filter(|existing| existing.group.eq_ignore_ascii_case(&session.group))
+                    .count();
+                if active_count as i64 >= limit {
+                    drop(sessions);
+                    let _ = tx
+                        .send(Ok(WebMessageResponse {
+                            response: "createFailed:session_limit_reached".into(),
+                            url: String::new(),
+                            cookies: String::new(),
+                        }))
+                        .await;
+                    return Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))));
+                }
             }
             sessions.insert(id.clone(), session.clone());
         }
@@ -3497,17 +3552,7 @@ impl WebViewIpc for WebViewService {
             if !session.app_key.is_empty() && app_key.as_deref() != Some(session.app_key.as_str()) {
                 return Err(Status::permission_denied("Not this session's app"));
             }
-            let _ = session
-                .create_tx
-                .send(Ok(WebMessageResponse {
-                    response: "shutdown:".into(),
-                    url: String::new(),
-                    cookies: String::new(),
-                }))
-                .await;
-            self.state.sessions.write().await.remove(&id);
-            let _ = session.closed_tx.send(true);
-            let _ = self.state.client_events.send(());
+            shutdown_session_if_current(&self.state, &id, &session, "app-shutdown").await;
         }
         Ok(GrpcResponse::new(()))
     }
@@ -3803,35 +3848,13 @@ impl BrowserIpc for BrowserService {
             if remaining_streams > 0 {
                 return;
             }
-            let was_primary = *session_for_stream.primary_client_id.read().await == client_id;
-            let owner = session_for_stream.owner_client_id.read().await.clone();
-            {
-                let mut clients = session_for_stream.clients.lock().await;
-                if !was_primary && owner != client_id {
-                    clients.remove(&client_id);
-                }
-            }
-            if *session_for_stream.closed_tx.borrow() {
-                return;
-            }
-            if was_primary
-                && !owner.is_empty()
-                && session_for_stream
-                    .clients
-                    .lock()
-                    .await
-                    .get(&owner)
-                    .is_some_and(|c| c.active_streams > 0)
-            {
-                set_primary(&session_for_stream, &owner).await;
-            } else if was_primary {
+            if !session_continues_without(&session_for_stream, &client_id).await {
                 // On a browser reload, Chromium closes the gRPC-Web stream concurrently with
                 // issuing GET /{id}/...; give nested_refresh/root_page a brief window to set
                 // restart_requested and send "refreshed:" before we send "shutdown:".
-                if !*session_for_stream.closed_tx.borrow()
-                    && !session_for_stream
-                        .restart_requested
-                        .load(std::sync::atomic::Ordering::Acquire)
+                if !session_for_stream
+                    .restart_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
                 {
                     let mut closed_rx = session_for_stream.closed_tx.subscribe();
                     let _ = tokio::time::timeout(PRIMARY_STREAM_RESTART_HANDOFF, async {
@@ -3842,10 +3865,11 @@ impl BrowserIpc for BrowserService {
                     })
                     .await;
                 }
-                if !*session_for_stream.closed_tx.borrow()
-                    && !session_for_stream
-                        .restart_requested
-                        .load(std::sync::atomic::Ordering::Acquire)
+                // Asked again after the wait: the owner, or this same browser, may have come back meanwhile.
+                if !session_for_stream
+                    .restart_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && !session_continues_without(&session_for_stream, &client_id).await
                 {
                     shutdown_session_if_current(
                         &state_for_stream,
@@ -3982,6 +4006,12 @@ impl BrowserIpc for BrowserService {
             }));
         }
         let mut sequence = session.sequence.lock().await;
+        if *session.primary_client_id.read().await != request.client_id {
+            return Ok(GrpcResponse::new(SendMessageResponse {
+                id: request.id,
+                success: true,
+            }));
+        }
         if request.sequence < sequence.0 {
             return Ok(GrpcResponse::new(SendMessageResponse {
                 id: request.id,
@@ -4128,7 +4158,14 @@ impl BrowserIpc for BrowserService {
             let current = session.primary_client_id.read().await.clone();
             let owner = session.owner_client_id.read().await.clone();
             let lent_by = session.lent_by.read().await.clone();
+            let target_active = session
+                .clients
+                .lock()
+                .await
+                .get(&request.target)
+                .is_some_and(|c| c.active_streams > 0);
             let still_allowed = valid
+                && target_active
                 && (request.client_id == current
                     || (request.client_id == owner && request.target == owner)
                     || (request.client_id == lent_by
@@ -4292,6 +4329,42 @@ async fn set_primary(session: &Session, target: &str) {
     *session.primary_client_id.write().await = target.to_owned();
     *session.sequence.lock().await = (1, BTreeMap::new());
     broadcast_primary_changed(session, target).await;
+}
+
+/// Whether the session goes on after a browser's last stream closed: it has ended already, the browser is back, someone else
+/// holds control, or the connected owner is given control back here. A browser that is really gone leaves the roster.
+/// Decided under the control-change lock, so a hand-off in progress finishes first.
+async fn session_continues_without(session: &Session, client_id: &str) -> bool {
+    let _control = session.control_change.lock().await;
+    if *session.closed_tx.borrow() {
+        return true;
+    }
+    let is_primary = *session.primary_client_id.read().await == client_id;
+    let owner = session.owner_client_id.read().await.clone();
+    {
+        let mut clients = session.clients.lock().await;
+        if clients
+            .get(client_id)
+            .is_some_and(|client| client.active_streams > 0)
+        {
+            return true;
+        }
+        let owner_takes_over = owner != client_id
+            && clients
+                .get(&owner)
+                .is_some_and(|client| client.active_streams > 0);
+        if is_primary && !owner_takes_over {
+            return false;
+        }
+        if owner != client_id {
+            clients.remove(client_id);
+        }
+    }
+    if is_primary {
+        session.lent_by.write().await.clear();
+        set_primary(session, &owner).await;
+    }
+    true
 }
 
 async fn process_client_response(session: &Session, response: ClientFileReadResponse) {
@@ -4461,10 +4534,24 @@ impl AppMessageIpc for AppMessageService {
             return Ok(GrpcResponse::new(app_message_failed("app_disconnected", "The app is not connected.")));
         }
 
+        struct PendingAppReplyGuard {
+            session: Arc<Session>,
+            correlation_id: String,
+        }
+
+        impl Drop for PendingAppReplyGuard {
+            fn drop(&mut self) {
+                if let Ok(mut waiting) = self.session.app_replies.try_lock() {
+                    waiting.remove(&self.correlation_id);
+                }
+            }
+        }
+
         let correlation_id = Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel();
         {
             let mut waiting = session.app_replies.lock().await;
+            waiting.retain(|_, sender| !sender.is_closed());
             if waiting.len() >= APP_MESSAGE_MAX_PENDING {
                 return Ok(GrpcResponse::new(app_message_failed(
                     "too_many_requests",
@@ -4473,6 +4560,10 @@ impl AppMessageIpc for AppMessageService {
             }
             waiting.insert(correlation_id.clone(), tx);
         }
+        let _pending_guard = PendingAppReplyGuard {
+            session: session.clone(),
+            correlation_id: correlation_id.clone(),
+        };
 
         let envelope = AppMessageEnvelope {
             correlation_id: &correlation_id,
@@ -6127,16 +6218,32 @@ async fn start_app(
     if !session.owner_key.is_empty() && session.enable_mirrors && !owner_request {
         return redirect(&format!("/mirror/{id}"));
     }
-    if session.in_use.load(std::sync::atomic::Ordering::Relaxed) && !owner_request {
-        let html = "<!doctype html><html lang='en'><head><title>Session In Use</title><meta charset='utf-8'></head><body style='margin:24px;font-family:Segoe UI,system-ui,sans-serif;text-align:center'><h2>This session is already in use</h2><p>Another browser currently has this session open.</p></body></html>";
-        return Response::builder()
-            .status(StatusCode::CONFLICT)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::from(html))
-            .unwrap_or_else(|_| {
-                text_response(StatusCode::CONFLICT, "This session is already in use.")
-            });
-    }
+    let newly_claimed = if !owner_request {
+        if session
+            .in_use
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let html = "<!doctype html><html lang='en'><head><title>Session In Use</title><meta charset='utf-8'></head><body style='margin:24px;font-family:Segoe UI,system-ui,sans-serif;text-align:center'><h2>This session is already in use</h2><p>Another browser currently has this session open.</p></body></html>";
+            return Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Body::from(html))
+                .unwrap_or_else(|_| {
+                    text_response(StatusCode::CONFLICT, "This session is already in use.")
+                });
+        }
+        true
+    } else {
+        !session
+            .in_use
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    };
     let mut page_cookie = None;
     if !owner_request {
         if let Some(voice) = &session.voice {
@@ -6150,10 +6257,7 @@ async fn start_app(
     }
     *session.captured_cookies.write().await =
         capture_cookies_json(&headers, state.authorization_enabled);
-    if !session
-        .in_use
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
+    if newly_claimed {
         let _ = state.client_events.send(());
         let _ = session
             .create_tx
@@ -6335,14 +6439,7 @@ async fn nested_refresh(
             cookies: String::new(),
         }))
         .await;
-    let mut sessions = state.sessions.write().await;
-    if sessions
-        .get(&id)
-        .is_some_and(|current| Arc::ptr_eq(current, &session))
-    {
-        sessions.remove(&id);
-        let _ = state.client_events.send(());
-    }
+    shutdown_session_if_current(&state, &id, &session, "restart-timeout").await;
     let html = format!(
         "<!doctype html><html><head><title>Restart Failed</title></head><body><div style='color:#a94442;background:#f2dede;text-align:center;font:large Verdana'><p>Failed to restart {}.</p><p>Running with Pid {} on system {}.</p></div></body></html>",
         html_escape(&session.process_name),
@@ -7154,6 +7251,8 @@ mod tests {
             sessions: Default::default(),
             client_cache: Default::default(),
             server_cache: Default::default(),
+            cache_settings_path: None,
+            cache_settings_lock: Arc::new(std::sync::Mutex::new(())),
             cache_timeout: Duration::from_secs(600),
             client_events: tokio::sync::broadcast::channel(16).0,
             started: Instant::now(),
@@ -7731,6 +7830,551 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn test_session(
+        id: &str,
+        voice_host_key: &str,
+    ) -> (Arc<Session>, mpsc::Receiver<Result<WebMessageResponse, Status>>) {
+        let (create_tx, create_rx) = mpsc::channel(32);
+        let (browser_messages, _) = tokio::sync::broadcast::channel(64);
+        let session = Arc::new(Session {
+            id: id.to_owned(),
+            html_host_path: RwLock::new(String::new()),
+            markup: String::new(),
+            process_name: "test-app".into(),
+            host_name: "test-host".into(),
+            pid: 42,
+            group: "test-group".into(),
+            app_key: String::new(),
+            owner_token: RwLock::new(String::new()),
+            owner_key: String::new(),
+            voice: VoiceRoom::create(voice_host_key),
+            owner_holds_app: std::sync::atomic::AtomicBool::new(false),
+            owner_page_served: std::sync::atomic::AtomicBool::new(false),
+            page_served: std::sync::atomic::AtomicBool::new(false),
+            enable_mirrors: false,
+            participant_events: false,
+            local_page_events: false,
+            create_tx,
+            browser_messages,
+            message_history: Mutex::new(Vec::new()),
+            latest_scroll: Mutex::new(None),
+            clients: Mutex::new(HashMap::new()),
+            next_join_order: std::sync::atomic::AtomicU64::new(1),
+            owner_client_id: RwLock::new(String::new()),
+            primary_client_id: RwLock::new(String::new()),
+            owner_control_initialized: std::sync::atomic::AtomicBool::new(false),
+            restart_requested: std::sync::atomic::AtomicBool::new(false),
+            restart_requested_notify: tokio::sync::Notify::new(),
+            refresh_armed: std::sync::atomic::AtomicBool::new(false),
+            captured_cookies: RwLock::new("{}".to_owned()),
+            controller_user_id: RwLock::new(None),
+            closed_tx: tokio::sync::watch::channel(false).0,
+            lent_by: RwLock::new(String::new()),
+            control_change: Mutex::new(()),
+            sequence: Mutex::new((1, BTreeMap::new())),
+            in_use: std::sync::atomic::AtomicBool::new(false),
+            file_tx: RwLock::new(None),
+            pending: Mutex::new(HashMap::new()),
+            file_cache: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            total_files_read: std::sync::atomic::AtomicI32::new(0),
+            total_bytes_read: std::sync::atomic::AtomicI64::new(0),
+            ping_active: std::sync::atomic::AtomicBool::new(false),
+            app_replies: Mutex::new(HashMap::new()),
+        });
+        (session, create_rx)
+    }
+
+    /// Lets every spawned task run until it waits for something.
+    async fn let_tasks_run() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn start_app_concurrent_non_owner_claims_only_once() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, mut create_rx) = test_session(&id, &"E".repeat(64));
+        state.sessions.write().await.insert(id.clone(), session.clone());
+
+        let mut h1 = HeaderMap::new();
+        h1.insert(header::COOKIE, HeaderValue::from_static("caller=one"));
+        let mut h2 = HeaderMap::new();
+        h2.insert(header::COOKIE, HeaderValue::from_static("caller=two"));
+
+        // Holding the cookies keeps a caller that got past the in-use check from finishing, so both are in at once.
+        let held = session.captured_cookies.read().await;
+        let one = tokio::spawn(start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h1));
+        let two = tokio::spawn(start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h2));
+        let_tasks_run().await;
+        drop(held);
+        let (r1, r2) = (one.await.unwrap(), two.await.unwrap());
+
+        let mut statuses = [r1.status(), r2.status()];
+        statuses.sort_by_key(|s| s.as_u16());
+        assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+
+        let (winner, loser) = if r1.status() == StatusCode::SEE_OTHER {
+            (r1, r2)
+        } else {
+            (r2, r1)
+        };
+        assert!(winner.headers().get(header::SET_COOKIE).is_some());
+        assert!(loser.headers().get(header::SET_COOKIE).is_none());
+
+        let first = create_rx.try_recv().unwrap().unwrap();
+        assert_eq!(first.response, "browserAttached:");
+        assert!(create_rx.try_recv().is_err(), "browserAttached must only be sent once");
+    }
+
+    #[tokio::test]
+    async fn webview_shutdown_does_not_remove_restarted_session() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (old_session, _old_rx) = test_session(&id, "");
+        let (new_session, mut new_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), new_session.clone());
+
+        // Shutting down the superseded Arc must leave the new session untouched.
+        shutdown_session_if_current(&state, &id, &old_session, "app-shutdown").await;
+        let current = state.sessions.read().await.get(&id).cloned().expect("new session kept");
+        assert!(Arc::ptr_eq(&current, &new_session));
+        assert!(!*new_session.closed_tx.borrow());
+        assert!(new_rx.try_recv().is_err());
+
+        // Calling WebViewService::shutdown on the current session removes and closes it.
+        let service = WebViewService { state: state.clone() };
+        service
+            .shutdown(Request::new(IdMessageRequest { id: id.clone() }))
+            .await
+            .unwrap();
+        assert!(state.sessions.read().await.get(&id).is_none());
+        assert!(*new_session.closed_tx.borrow());
+        assert_eq!(new_rx.try_recv().unwrap().unwrap().response, "shutdown:");
+        assert_eq!(
+            state.shutdown_reasons.lock().await.get(&id).map(|(_, r)| r.as_str()),
+            Some("app-shutdown")
+        );
+    }
+
+    #[test]
+    fn pending_update_and_uninstall_ack_remove_checks_request_id() {
+        let mut updates = AgentUpdateState::default();
+        let (tx, _rx) = oneshot::channel();
+        updates.pending.insert(
+            "PC-1",
+            PendingUpdateAck {
+                request_id: "req-new".into(),
+                ignore_request_id: None,
+                sender: tx,
+            },
+        );
+        updates.remove_pending_if("PC-1", "req-old");
+        assert!(updates.pending.contains_key("PC-1"));
+        updates.remove_pending_if("PC-1", "req-new");
+        assert!(!updates.pending.contains_key("PC-1"));
+
+        let mut uninstalls = AgentUninstallState::default();
+        let (tx, _rx) = oneshot::channel();
+        uninstalls.pending.insert(
+            "PC-1",
+            PendingUninstallAck {
+                request_id: "req-new".into(),
+                ignore_request_id: None,
+                sender: tx,
+            },
+        );
+        uninstalls.remove_pending_if("PC-1", "req-old");
+        assert!(uninstalls.pending.contains_key("PC-1"));
+        uninstalls.remove_pending_if("PC-1", "req-new");
+        assert!(!uninstalls.pending.contains_key("PC-1"));
+    }
+
+    #[tokio::test]
+    async fn start_session_concurrent_calls_only_accept_one() {
+        let state = test_state();
+        let mut commands = add_agent(&state, "PC-1").await;
+        let service = admin(&state);
+
+        let make_req = || {
+            admin_request(agent::StartSessionRequest {
+                machine_id: "PC-1".into(),
+                ..Default::default()
+            })
+        };
+        // Both calls queue for the launches, so a check and an insert under separate locks would interleave.
+        let held = state.launches.lock().await;
+        let (r1, r2, ()) = tokio::join!(
+            service.start_session(make_req()),
+            service.start_session(make_req()),
+            async move {
+                let_tasks_run().await;
+                drop(held);
+            },
+        );
+        let r1 = r1.unwrap().into_inner();
+        let r2 = r2.unwrap().into_inner();
+        let accepted_count = [r1.accepted, r2.accepted].into_iter().filter(|&b| b).count();
+        assert_eq!(accepted_count, 1);
+        assert!(commands.try_recv().is_ok());
+        assert!(commands.try_recv().is_err(), "only one launch command should be sent");
+    }
+
+    #[tokio::test]
+    async fn app_message_cancelled_calls_do_not_leak_pending_slots() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, mut create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+
+        // Populate APP_MESSAGE_MAX_PENDING closed senders (simulating cancelled callers whose drop couldn't acquire the lock).
+        {
+            let mut waiting = session.app_replies.lock().await;
+            for i in 0..APP_MESSAGE_MAX_PENDING {
+                let (tx, rx) = oneshot::channel();
+                drop(rx);
+                waiting.insert(format!("stale-{i}"), tx);
+            }
+        }
+
+        // Also exercise a live cancelled call via timeout.
+        let service = AppMessageService { state: state.clone() };
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            service.send(Request::new(AppMessageRequest {
+                id: id.clone(),
+                name: "ping".into(),
+                payload: "{}".into(),
+                timeout_ms: 5000,
+            })),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        let _ = create_rx.try_recv();
+
+        // A subsequent call must prune stale entries and succeed once the app replies.
+        let send_task = tokio::spawn({
+            let state = state.clone();
+            let id = id.clone();
+            async move {
+                let service = AppMessageService { state };
+                service
+                    .send(Request::new(AppMessageRequest {
+                        id,
+                        name: "ping".into(),
+                        payload: "{}".into(),
+                        timeout_ms: 5000,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner()
+            }
+        });
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), create_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let json = msg.response.strip_prefix(APP_MESSAGE_PREFIX).unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(json).unwrap();
+        let corr = envelope["correlationId"].as_str().unwrap();
+        let reply_json = format!(r#"{{"correlationId":"{corr}","ok":true,"payload":"pong"}}"#);
+        deliver_app_reply(&session, &reply_json).await;
+
+        let reply = send_task.await.unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.payload, "pong");
+        assert!(session.app_replies.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_primary_refuses_disconnected_target_with_zero_streams() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, _rx) = test_session(&id, "");
+        {
+            let mut clients = session.clients.lock().await;
+            clients.insert(
+                "owner".into(),
+                BrowserClient {
+                    key: "k-owner".into(),
+                    owner: true,
+                    join_order: 1,
+                    user_name: "Owner".into(),
+                    active_streams: 0,
+                },
+            );
+            clients.insert(
+                "tech".into(),
+                BrowserClient {
+                    key: "k-tech".into(),
+                    owner: false,
+                    join_order: 2,
+                    user_name: "Tech".into(),
+                    active_streams: 1,
+                },
+            );
+        }
+        *session.owner_client_id.write().await = "owner".into();
+        *session.primary_client_id.write().await = "tech".into();
+        state.sessions.write().await.insert(id.clone(), session.clone());
+
+        let service = BrowserService { state: state.clone() };
+        service
+            .set_primary(Request::new(SetPrimaryRequest {
+                id: id.clone(),
+                client_id: "tech".into(),
+                client_key: "k-tech".into(),
+                target: "owner".into(),
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *session.primary_client_id.read().await,
+            "tech",
+            "must not transfer primary to a client with 0 active streams"
+        );
+    }
+
+    async fn open_stream(service: &BrowserService, id: &str, client: &str, is_owner: bool) -> BrowserOutbound {
+        service
+            .receive_message(Request::new(ReceiveMessageRequest {
+                id: id.into(),
+                client_id: client.into(),
+                client_key: format!("k-{client}"),
+                is_owner,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn hand_control(service: &BrowserService, id: &str, from: &str, to: &str) {
+        service
+            .set_primary(Request::new(SetPrimaryRequest {
+                id: id.into(),
+                client_id: from.into(),
+                client_key: format!("k-{from}"),
+                target: to.into(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// A session where the owner has handed control to a technician; both are connected.
+    async fn session_with_tech_in_control() -> (
+        AppState,
+        BrowserService,
+        Arc<Session>,
+        mpsc::Receiver<Result<WebMessageResponse, Status>>,
+        BrowserOutbound,
+        BrowserOutbound,
+    ) {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+        let service = BrowserService { state: state.clone() };
+        let owner = open_stream(&service, &id, "owner", true).await;
+        let tech = open_stream(&service, &id, "tech", false).await;
+        hand_control(&service, &id, "owner", "tech").await;
+        assert_eq!(*session.primary_client_id.read().await, "tech");
+        (state, service, session, create_rx, owner, tech)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_leaves_gives_control_to_the_owner_and_leaves_the_roster() {
+        let (state, _service, session, _create_rx, _owner, tech) = session_with_tech_in_control().await;
+        *session.lent_by.write().await = "tech".into();
+        let mut messages = session.browser_messages.subscribe();
+
+        drop(tech);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert_eq!(*session.primary_client_id.read().await, "owner");
+        assert_eq!(*session.lent_by.read().await, "");
+        assert_eq!(session.clients.lock().await.keys().collect::<Vec<_>>(), ["owner"]);
+        let mut roster = None;
+        while let Ok(message) = messages.try_recv() {
+            if message.request.starts_with("participants:") {
+                roster = Some(message.request);
+            }
+        }
+        let roster = roster.expect("the roster is sent");
+        assert!(roster.contains("owner") && !roster.contains("tech"), "{roster}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_who_comes_back_during_the_handoff_wait_keeps_the_session() {
+        let (state, service, session, _create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let _owner = open_stream(&service, &session.id, "owner", true).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert!(!*session.closed_tx.borrow());
+        assert_eq!(*session.primary_client_id.read().await, "owner");
+        assert_eq!(session.clients.lock().await.keys().collect::<Vec<_>>(), ["owner"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_comes_back_during_the_handoff_wait_keeps_the_session() {
+        let (state, service, session, _create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let _tech = open_stream(&service, &session.id, "tech", false).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert_eq!(*session.primary_client_id.read().await, "tech");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ends_when_its_controller_leaves_and_nobody_comes_back() {
+        let (state, _service, session, mut create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(!state.sessions.read().await.contains_key(&session.id));
+        assert!(*session.closed_tx.borrow());
+        assert_eq!(create_rx.try_recv().unwrap().unwrap().response, "shutdown:");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_whose_caller_hangs_up_still_closes_the_session() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        // Kept, never read: the app's queue stays full.
+        let (session, _create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+        while session.create_tx.try_send(Ok(WebMessageResponse::default())).is_ok() {}
+
+        let service = WebViewService { state: state.clone() };
+        let call = service.shutdown(Request::new(IdMessageRequest { id: id.clone() }));
+        assert!(tokio::time::timeout(Duration::from_millis(50), call).await.is_err());
+
+        tokio::time::sleep(SHUTDOWN_NOTICE_TIMEOUT).await;
+        let_tasks_run().await;
+        assert!(!state.sessions.read().await.contains_key(&id));
+        assert!(*session.closed_tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn concurrent_creates_stay_within_the_groups_session_limit() {
+        let mut state = test_state();
+        state.authorization_enabled = true;
+        state.group_cache.lock().await.insert(
+            "shop".into(),
+            (
+                Instant::now() + Duration::from_secs(60),
+                RemoteTicketGroupInfo {
+                    active: true,
+                    max_concurrent_sessions: 1,
+                },
+            ),
+        );
+        let create = || {
+            let service = WebViewService { state: state.clone() };
+            tokio::spawn(async move {
+                let mut answers = service
+                    .create_web_view(Request::new(CreateWebViewRequest {
+                        id: Uuid::new_v4().to_string(),
+                        group: "shop".into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                tokio_stream::StreamExt::next(&mut answers).await.unwrap().unwrap().response
+            })
+        };
+        // Both pass the first count, then wait here.
+        let held = state.session_controllers.lock().await;
+        let (one, two) = (create(), create());
+        let_tasks_run().await;
+        drop(held);
+
+        let mut answers = [one.await.unwrap(), two.await.unwrap()];
+        answers.sort();
+        assert_eq!(answers, ["createFailed:session_limit_reached", "created:"]);
+        assert_eq!(state.sessions.read().await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_that_waited_while_control_moved_is_dropped() {
+        let (state, _service, session, mut create_rx, _owner, _tech) = session_with_tech_in_control().await;
+        let held = session.sequence.lock().await;
+        let send = tokio::spawn({
+            let service = BrowserService { state: state.clone() };
+            let id = session.id.clone();
+            async move {
+                service
+                    .send_message(Request::new(SendSequenceMessageRequest {
+                        id,
+                        client_id: "tech".into(),
+                        client_key: "k-tech".into(),
+                        message: "__bwv:stale".into(),
+                        sequence: 1,
+                        is_primary: true,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+            }
+        });
+        let_tasks_run().await;
+        *session.primary_client_id.write().await = "owner".into();
+        drop(held);
+        send.await.unwrap();
+
+        assert!(create_rx.try_recv().is_err(), "the old controller's input must not reach the app");
+        assert_eq!(session.sequence.lock().await.0, 1, "the new controller's numbering is untouched");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_that_times_out_closes_the_session() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, mut create_rx) = test_session(&id, "");
+        *session.file_tx.write().await = Some(mpsc::channel(1).0);
+        session
+            .page_served
+            .store(true, std::sync::atomic::Ordering::Release);
+        state.sessions.write().await.insert(id.clone(), session.clone());
+
+        let response = nested_refresh(
+            state.clone(),
+            id.clone(),
+            "page".into(),
+            HashMap::new(),
+            String::new(),
+            HeaderMap::new(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!state.sessions.read().await.contains_key(&id));
+        assert!(*session.closed_tx.borrow(), "streams of the ended session must be told");
+        let mut sent = Vec::new();
+        while let Ok(message) = create_rx.try_recv() {
+            sent.push(message.unwrap().response);
+        }
+        assert_eq!(sent, ["refreshed:", "shutdown:"]);
+    }
 }
-
-

@@ -38,6 +38,9 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.4"
 uuid = { version = "1.19.0", features = ["v4"] }
 
+[dev-dependencies]
+tokio = { version = "1.49.0", features = ["test-util"] }
+
 [build-dependencies]
 protoc-bin-vendored = "3.2.0"
 tonic-prost-build = "0.14.2"
