@@ -3674,6 +3674,17 @@ impl WebViewIpc for WebViewService {
     }
 }
 
+/// An id a browser sent, fit for the log: anyone can call, so text that is not a GUID is left out.
+fn logged_id(id: &str) -> String {
+    Uuid::parse_str(id).map_or_else(|_| "(not a GUID)".into(), |id| id.to_string())
+}
+
+/// Why a browser's page stays blank or read-only. Information, not a warning: callers who are not signed in must not be
+/// able to push real warnings out of the relay's event log.
+fn log_stream_refused(session_id: &str, client_id: &str, reason: &str) {
+    info!(session_id = %logged_id(session_id), client_id = %logged_id(client_id), reason, "browser stream refused");
+}
+
 struct BrowserService {
     state: AppState,
 }
@@ -3690,7 +3701,10 @@ impl BrowserIpc for BrowserService {
         let request = request.into_inner();
         let session = wait_for_session(&self.state, &request.id, Duration::from_secs(60))
             .await
-            .ok_or_else(|| Status::not_found("Session not found"))?;
+            .ok_or_else(|| {
+                log_stream_refused(&request.id, &request.client_id, "session not found");
+                Status::not_found("Session not found")
+            })?;
         if !browser_call_allowed(
             &self.state,
             &metadata,
@@ -3701,11 +3715,19 @@ impl BrowserIpc for BrowserService {
         )
         .await
         {
+            // The reason only: never the ticket, the owner token or the client key.
+            let reason = if remote_ticket_from_metadata(&metadata).is_none() {
+                "no sign-in ticket"
+            } else {
+                "the sign-in ticket is not valid for this session's group"
+            };
+            log_stream_refused(&session.id, &request.client_id, reason);
             return Err(Status::permission_denied(
                 "Sign in to a group that may open this session.",
             ));
         }
         if request.client_id.trim().is_empty() {
+            log_stream_refused(&session.id, "", "no client id");
             return Err(Status::invalid_argument("ClientId cannot be empty"));
         }
         let signed_in_name = remote_ticket_from_metadata(&metadata)
@@ -3723,6 +3745,7 @@ impl BrowserIpc for BrowserService {
                 .get(&request.client_id)
                 .is_some_and(|c| c.key != request.client_key)
             {
+                log_stream_refused(&session.id, &request.client_id, "the client id is in use with another key");
                 let (_tx, rx) = mpsc::channel(1);
                 return Ok(GrpcResponse::new(Box::pin(ReceiverStream::new(rx))));
             }
@@ -3753,6 +3776,12 @@ impl BrowserIpc for BrowserService {
                 client.owner = true;
             }
         }
+        info!(
+            session_id = %session.id,
+            client_id = %logged_id(&request.client_id),
+            owner = is_owner,
+            "browser stream opened"
+        );
         let (history, mut messages) = {
             let mut history = session.message_history.lock().await;
             let mut snapshot = if session.enable_mirrors {
@@ -3845,6 +3874,12 @@ impl BrowserIpc for BrowserService {
                     0
                 }
             };
+            info!(
+                session_id = %session_for_stream.id,
+                client_id = %logged_id(&client_id),
+                remaining_streams,
+                "browser stream closed"
+            );
             if remaining_streams > 0 {
                 return;
             }
@@ -6749,6 +6784,7 @@ async fn mirror_page(
         None
     };
     let has_voice_key = voice_key.is_some();
+    let session_id = id.clone();
     let mut response = serve_file_path(
         state,
         id,
@@ -6758,6 +6794,8 @@ async fn mirror_page(
         voice_key,
     )
     .await;
+    // With no "browser stream opened" after this, the page's script did not get as far as connecting.
+    info!(session_id = %session_id, status = response.status().as_u16(), "mirror page served");
     if has_voice_key {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -8376,5 +8414,83 @@ mod tests {
             sent.push(message.unwrap().response);
         }
         assert_eq!(sent, ["refreshed:", "shutdown:"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_browser_stream_is_logged_with_its_reason_and_no_secrets() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        // For the whole test process: a subscriber for one thread misses lines another test's thread logged first.
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+        .unwrap();
+        let mut state = test_state();
+        state.authorization_enabled = true;
+        state.ticket_secret = Some("signing-secret".into());
+        let id = Uuid::new_v4().to_string();
+        let (session, _create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+        let service = BrowserService { state: state.clone() };
+        let tech = Uuid::new_v4().to_string();
+        let request = || {
+            Request::new(ReceiveMessageRequest {
+                id: id.clone(),
+                client_id: tech.clone(),
+                client_key: "secret-client-key".into(),
+                owner_token: "secret-owner-token".into(),
+                ..Default::default()
+            })
+        };
+
+        assert!(service.receive_message(request()).await.is_err());
+        let mut with_ticket = request();
+        with_ticket
+            .metadata_mut()
+            .insert("x-relay-ticket", "secret.ticket".parse().unwrap());
+        assert!(service.receive_message(with_ticket).await.is_err());
+
+        // The same client id with another key: refused once authorization is out of the way.
+        let mut open = state.clone();
+        open.authorization_enabled = false;
+        let service = BrowserService { state: open };
+        let _tech = open_stream(&service, &id, &tech, false).await;
+        let _refused = service.receive_message(request()).await.unwrap();
+
+        // Text that is not an id does not reach the log.
+        let mut forged = request();
+        forged.get_mut().client_id = "x\nforged line".into();
+        service.receive_message(forged).await.unwrap();
+
+        let all = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!all.contains("forged"), "{all}");
+        let text = all.lines().filter(|line| line.contains(&id)).collect::<Vec<_>>().join("\n");
+        for expected in [
+            "browser stream refused",
+            "no sign-in ticket",
+            "the sign-in ticket is not valid for this session's group",
+            "the client id is in use with another key",
+            "browser stream opened",
+            "(not a GUID)",
+            id.as_str(),
+            tech.as_str(),
+        ] {
+            assert!(text.contains(expected), "{expected} is missing from {text}");
+        }
+        assert!(!text.contains("secret"), "{text}");
     }
 }
