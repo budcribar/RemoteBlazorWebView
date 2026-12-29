@@ -90,8 +90,6 @@ namespace PeakSWC.RemoteWebView
                 bool isOwner = OwnerAccess.AcceptsOwner(serviceState, request.IsOwner, request.OwnerToken);
                 if (request.IsOwner && !isOwner)
                     logger.LogWarning("Owner claim without the owner token ignored. Id: {Id}, ClientId: {ClientId}", request.Id, request.ClientId);
-                if (isOwner)
-                    serviceState.OwnerClientId = request.ClientId;
 
                 using var linkedToken = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, serviceState.Token);
 
@@ -110,6 +108,9 @@ namespace PeakSWC.RemoteWebView
                 await serviceState.BrowserIPC.ControlChange.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
+                    if (isOwner)
+                        serviceState.OwnerClientId = request.ClientId;
+
                     if (isOwner && !serviceState.OwnerControlInitialized)
                     {
                         serviceState.OwnerControlInitialized = true;
@@ -348,14 +349,26 @@ namespace PeakSWC.RemoteWebView
                         logger.LogWarning("Claim of control refused: control is kept for the user who started this session. Id: {Id}, ClientId: {ClientId}", request.Id, request.ClientId);
                         return new SendMessageResponse { Id = request.Id, Success = false };
                     }
-                    if (!serviceState.ClientKeys.Bind(request.ClientId, request.ClientKey))
+
+                    await serviceState.BrowserIPC.ControlChange.WaitAsync(linkedToken.Token).ConfigureAwait(false);
+                    try
                     {
-                        logger.LogWarning("Claim of control refused: the clientId is in use with another key. Id: {Id}, ClientId: {ClientId}", request.Id, request.ClientId);
-                        return new SendMessageResponse { Id = request.Id, Success = false };
+                        if (string.IsNullOrEmpty(serviceState.PrimaryClientId))
+                        {
+                            if (!serviceState.ClientKeys.Bind(request.ClientId, request.ClientKey))
+                            {
+                                logger.LogWarning("Claim of control refused: the clientId is in use with another key. Id: {Id}, ClientId: {ClientId}", request.Id, request.ClientId);
+                                return new SendMessageResponse { Id = request.Id, Success = false };
+                            }
+                            serviceState.PrimaryClientId = request.ClientId;
+                            serviceState.IPC.MarkPrimary(request.ClientId);
+                            serviceState.IPC.BroadcastParticipants(serviceState.OwnerClientId, serviceState.PrimaryClientId);
+                        }
                     }
-                    serviceState.PrimaryClientId = request.ClientId;
-                    serviceState.IPC.MarkPrimary(request.ClientId);
-                    serviceState.IPC.BroadcastParticipants(serviceState.OwnerClientId, serviceState.PrimaryClientId);
+                    finally
+                    {
+                        serviceState.BrowserIPC.ControlChange.Release();
+                    }
                 }
 
                 // Only the controlling connection's input reaches the WebView; every other connection is read-only.

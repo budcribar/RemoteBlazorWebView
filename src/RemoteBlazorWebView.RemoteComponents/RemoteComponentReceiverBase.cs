@@ -12,6 +12,9 @@ public abstract class RemoteComponentReceiverBase(RemoteComponentConnection conn
 {
     private int _started, _received;
 
+    /// <summary>Guards generated backing fields across background message updates and UI reads.</summary>
+    protected object SyncRoot { get; } = new();
+
     public RemoteComponentConnection Connection { get; } = connection;
 
     /// <summary>Some values changed. Raised on the reading thread: use the component's InvokeAsync.</summary>
@@ -35,10 +38,22 @@ public abstract class RemoteComponentReceiverBase(RemoteComponentConnection conn
     {
         if (message.Set is not { } set) return Task.CompletedTask;
         var any = false;
-        foreach (var (name, value) in set)
+        List<(string Name, Exception Error)>? badValues = null;
+        lock (SyncRoot)
         {
-            try { any |= Apply(name, value); }
-            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException) { BadValue?.Invoke(name, ex); }
+            foreach (var (name, value) in set)
+            {
+                try { any |= Apply(name, value); }
+                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+                {
+                    (badValues ??= []).Add((name, ex));
+                }
+            }
+        }
+        if (badValues is not null)
+        {
+            foreach (var (name, ex) in badValues)
+                BadValue?.Invoke(name, ex);
         }
         Volatile.Write(ref _received, 1);
         if (any) Changed?.Invoke();

@@ -90,47 +90,89 @@ namespace PeakSWC.RemoteWebView
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size
             };
+            object watcherLock = new();
+            SemaphoreSlim streamGate = new(1, 1);
+            bool watcherDisposed = false;
 
             FileSystemEventHandler handler = async (sender, args) =>
             {
                 try
                 {
-                    watcher.EnableRaisingEvents = false;
-                    logger.LogInformation($"Change detected in file: {filePath}");
-
-                    // Wait briefly to ensure the file write is complete
-                    await Task.Delay(500, context.CancellationToken).ConfigureAwait(false);
-
-                    // Send notification about the change
-                    string updatedRunArguments = GetRunArguments(); // Update if necessary
-                    await responseStream.WriteAsync(new WatchFileResponse
+                    bool acquired = false;
+                    try
                     {
-                        Notification = new FileChangedNotification
+                        await streamGate.WaitAsync(context.CancellationToken).ConfigureAwait(false);
+                        acquired = true;
+
+                        lock (watcherLock)
                         {
-                            RunArguments = updatedRunArguments
+                            if (watcherDisposed || watcher == null)
+                                return;
+                            watcher.EnableRaisingEvents = false;
                         }
-                    }, context.CancellationToken).ConfigureAwait(false);
 
-                    // Stream the updated file
-                    await StreamFileInChunks(filePath, responseStream, context.CancellationToken).ConfigureAwait(false);
+                        logger.LogInformation($"Change detected in file: {filePath}");
 
-                    // Send zero-length chunk to indicate end of transfer
-                    await responseStream.WriteAsync(new WatchFileResponse
+                        // Wait briefly to ensure the file write is complete
+                        await Task.Delay(500, context.CancellationToken).ConfigureAwait(false);
+
+                        // Send notification about the change
+                        string updatedRunArguments = GetRunArguments(); // Update if necessary
+                        await responseStream.WriteAsync(new WatchFileResponse
+                        {
+                            Notification = new FileChangedNotification
+                            {
+                                RunArguments = updatedRunArguments
+                            }
+                        }, context.CancellationToken).ConfigureAwait(false);
+
+                        // Stream the updated file
+                        await StreamFileInChunks(fullPath, responseStream, context.CancellationToken).ConfigureAwait(false);
+
+                        // Send zero-length chunk to indicate end of transfer
+                        await responseStream.WriteAsync(new WatchFileResponse
+                        {
+                            Chunk = new FileChunk
+                            {
+                                Content = Google.Protobuf.ByteString.Empty
+                            }
+                        }, context.CancellationToken).ConfigureAwait(false);
+                    }
+                    finally
                     {
-                        Chunk = new FileChunk
+                        if (acquired)
                         {
-                            Content = Google.Protobuf.ByteString.Empty
+                            lock (watcherLock)
+                            {
+                                if (!watcherDisposed && watcher != null && !context.CancellationToken.IsCancellationRequested)
+                                {
+                                    try
+                                    {
+                                        watcher.EnableRaisingEvents = true;
+                                    }
+                                    catch (ObjectDisposedException)
+                                    {
+                                    }
+                                }
+                            }
+
+                            try
+                            {
+                                streamGate.Release();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
                         }
-                    }, context.CancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
                 }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, $"Error processing file change for {filePath}");
                 }
-
-                if (watcher != null)
-                    watcher.EnableRaisingEvents = true;
-
             };
             watcher.Error += (sender, args) =>
             {
@@ -153,11 +195,24 @@ namespace PeakSWC.RemoteWebView
             }
             finally
             {
-                watcher.EnableRaisingEvents = false;
-                watcher.Changed -= handler;
-                var temp = watcher;
-                watcher = null;
-                temp.Dispose();
+                FileSystemWatcher? toDispose;
+                lock (watcherLock)
+                {
+                    watcherDisposed = true;
+                    toDispose = watcher;
+                    watcher = null;
+                    if (toDispose != null)
+                    {
+                        toDispose.EnableRaisingEvents = false;
+                        toDispose.Changed -= handler;
+                    }
+                }
+                toDispose?.Dispose();
+
+                // Wait for any in-flight event handler to finish using responseStream before completing the RPC.
+                await streamGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                streamGate.Release();
+                streamGate.Dispose();
             }
         }
 

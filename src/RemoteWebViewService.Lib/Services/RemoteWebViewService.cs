@@ -287,8 +287,8 @@ namespace PeakSWC.RemoteWebView
             ServiceState? serviceState = null;
             try
             {
-                DateTime responseReceived = DateTime.UtcNow;
-                DateTime responseSent = DateTime.UtcNow;
+                long responseReceivedTicks = DateTime.UtcNow.Ticks;
+                long responseSentTicks = responseReceivedTicks;
 
                 if (!await requestStream.MoveNext(context.CancellationToken).ConfigureAwait(false))
                     return;
@@ -331,10 +331,11 @@ namespace PeakSWC.RemoteWebView
                             {
                                 while (!writerToken.Token.IsCancellationRequested)
                                 {
-                                    responseSent = DateTime.UtcNow;
+                                    long sentTicks = DateTime.UtcNow.Ticks;
+                                    Interlocked.Exchange(ref responseSentTicks, sentTicks);
                                     await responseStream.WriteAsync(new PingMessageResponse { Id = id, Cancelled = false }, writerToken.Token).ConfigureAwait(false);
                                     await Task.Delay(TimeSpan.FromSeconds(message.PingIntervalSeconds > 0 ? message.PingIntervalSeconds : 30), writerToken.Token).ConfigureAwait(false);
-                                    if (responseReceived < responseSent)
+                                    if (Interlocked.Read(ref responseReceivedTicks) < sentTicks)
                                     {
                                         await responseStream.WriteAsync(new PingMessageResponse { Id = id, Cancelled = true }, writerToken.Token).ConfigureAwait(false);
                                         logger.LogWarning("Ping timeout for Id: {Id}", id);
@@ -354,8 +355,9 @@ namespace PeakSWC.RemoteWebView
                     }
                     else
                     {
-                        responseReceived = DateTime.UtcNow;
-                        var delta = responseReceived.Subtract(responseSent);
+                        long receivedTicks = DateTime.UtcNow.Ticks;
+                        Interlocked.Exchange(ref responseReceivedTicks, receivedTicks);
+                        var delta = TimeSpan.FromTicks(receivedTicks - Interlocked.Read(ref responseSentTicks));
                         if (delta > serviceState.MaxClientPing)
                             serviceState.MaxClientPing = delta;
                     }

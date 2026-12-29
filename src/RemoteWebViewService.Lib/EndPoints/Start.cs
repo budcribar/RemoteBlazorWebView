@@ -26,7 +26,8 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 var serviceStateChannel = context.RequestServices.GetRequiredService<ConcurrentDictionary<string, Channel<string>>>();
 
                 ServiceState? serviceState = null;
-                bool markedInUse = false;
+                bool claimedInUse = false;
+                bool claimedOwnerHoldsApp = false;
                 try
                 {
                     serviceState = await serviceStateTaskSource.Task.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
@@ -70,32 +71,50 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         return;
                     }
 
-                    // Check if the service is already in use. The owner's own surface, proven by the app's key (checked above), is
-                    // never locked out: a remote browser that reached /app first (a tab left open from before the app was
-                    // restarted, say) must not keep the person at the PC out of their own window, where control is given and
-                    // taken back.
+                    // Check and atomically claim the service before awaiting WriteToClientAsync. The owner's own surface,
+                    // proven by the app's key (checked above), is never locked out: a remote browser that reached /app first
+                    // (a tab left open from before the app was restarted, say) must not keep the person at the PC out of their
+                    // own window, where control is given and taken back.
                     bool keyedOwner = ownerPage && OwnerAccess.IsKeyed(serviceState);
-                    bool alreadyInUse = serviceState.InUse;
-                    if (alreadyInUse && !keyedOwner)
+                    string lockedByUser = "";
+                    lock (serviceState.PageStateLock)
                     {
-                        LogPageRequest(context, guid, serviceState, $"locked (in use by {serviceState.User})");
+                        if (serviceState.InUse)
+                        {
+                            if (!keyedOwner)
+                            {
+                                lockedByUser = serviceState.User;
+                            }
+                            else if (ownerPage && !serviceState.OwnerHoldsApp)
+                            {
+                                serviceState.OwnerHoldsApp = true;
+                                claimedOwnerHoldsApp = true;
+                            }
+                        }
+                        else
+                        {
+                            serviceState.Cookies = context.Request.Cookies;
+                            serviceState.InUse = true;
+                            serviceState.User = context.User.GetUserDisplayName() ?? "";
+                            claimedInUse = true;
+                            if (ownerPage && !serviceState.OwnerHoldsApp)
+                            {
+                                serviceState.OwnerHoldsApp = true;
+                                claimedOwnerHoldsApp = true;
+                            }
+                        }
+                    }
+
+                    if (!claimedInUse && !keyedOwner)
+                    {
+                        LogPageRequest(context, guid, serviceState, $"locked (in use by {lockedByUser})");
                         context.Response.StatusCode = StatusCodes.Status409Conflict; // Conflict
                         context.Response.ContentType = "text/html";
-                        await context.Response.WriteAsync(LockedPage.Html(serviceState.User, guid)).ConfigureAwait(false);
+                        await context.Response.WriteAsync(LockedPage.Html(lockedByUser, guid)).ConfigureAwait(false);
                         return;
                     }
                     // Notify that the browser is attached, if applicable
                     await serviceState.IPC.WriteToClientAsync(new WebMessageResponse { Response = "browserAttached:" }).ConfigureAwait(false);
-
-                    // Set the service state only after notifying the client stream succeeds. An owner coming in after another
-                    // browser leaves that browser's cookies and name in place: it is still on the session.
-                    if (!alreadyInUse)
-                    {
-                        serviceState.Cookies = context.Request.Cookies;
-                        serviceState.InUse = true;
-                        markedInUse = true;
-                        serviceState.User = context.User.GetUserDisplayName() ?? "";
-                    }
 
                     // Notify all channels of the connection
                     foreach (var channel in serviceStateChannel.Values)
@@ -107,7 +126,6 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     // /app (it already has the host end), the remote user joins at /mirror and gets it there instead.
                     if (ownerPage)
                     {
-                        serviceState.OwnerHoldsApp = true;
                         if (OwnerAccess.IsKeyed(serviceState))
                             OwnerAccess.SetOwnerCookie(context, serviceState);
                     }
@@ -126,14 +144,21 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 catch(Exception)
                 {
                     LogPageRequest(context, guid, serviceState, serviceState == null ? "no app registered this id in time" : "failed");
-                    // markedInUse is set only after serviceState is assigned, so the null check was always true here.
-                    if (markedInUse)
+                    // Only roll back the flags claimed by this request.
+                    if (claimedInUse || claimedOwnerHoldsApp)
                     {
                         var state = serviceState!;
-                        state.InUse = false;
-                        state.OwnerHoldsApp = false;
-                        state.Cookies = null;
-                        state.User = "";
+                        lock (state.PageStateLock)
+                        {
+                            if (claimedInUse)
+                            {
+                                state.InUse = false;
+                                state.Cookies = null;
+                                state.User = "";
+                            }
+                            if (claimedOwnerHoldsApp)
+                                state.OwnerHoldsApp = false;
+                        }
                     }
                     if (!context.Response.HasStarted)
                     {

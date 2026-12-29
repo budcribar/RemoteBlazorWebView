@@ -47,7 +47,7 @@ namespace PeakSWC.RemoteBlazorWebView.RemoteComponents.Generators
             "Session", "Problem", "GetContractValues", "OnCallAsync", "ReadArg", "BuildRenderTree", "OnParametersSet",
             "OnParametersSetAsync", "OnInitialized", "OnInitializedAsync", "OnAfterRender", "OnAfterRenderAsync",
             "SetParametersAsync", "StateHasChanged", "ShouldRender", "InvokeAsync", "DisposeAsync",
-            "Connection", "Changed", "HasValues", "BadValue", "Start", "OnMessageAsync", "Apply", "SendCallAsync", "Read",
+            "Connection", "Changed", "HasValues", "BadValue", "Start", "OnMessageAsync", "Apply", "SendCallAsync", "Read", "SyncRoot",
             "Equals", "GetHashCode", "GetType", "ToString", "MemberwiseClone",
         };
 
@@ -201,7 +201,7 @@ namespace PeakSWC.RemoteBlazorWebView.RemoteComponents.Generators
             foreach (var v in c.Values)
             {
                 sb.AppendLine($"    private {v.Type} _{Camel(v.Name)} = default!;");
-                sb.AppendLine($"    public {v.Type} {v.Name} => _{Camel(v.Name)};");
+                sb.AppendLine($"    public {v.Type} {v.Name} {{ get {{ lock (SyncRoot) return _{Camel(v.Name)}; }} }}");
             }
             foreach (var cb in c.Callbacks)
                 sb.AppendLine(cb.ArgType is null
@@ -213,7 +213,7 @@ namespace PeakSWC.RemoteBlazorWebView.RemoteComponents.Generators
             sb.AppendLine("        switch (name)");
             sb.AppendLine("        {");
             foreach (var v in c.Values)
-                sb.AppendLine($"            case \"{v.Name}\": _{Camel(v.Name)} = Read<{v.Type}>(value); return true;");
+                sb.AppendLine($"            case \"{v.Name}\": {{ var v = Read<{v.Type}>(value); lock (SyncRoot) _{Camel(v.Name)} = v; return true; }}");
             sb.AppendLine("            default: return false;");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
