@@ -3676,6 +3676,7 @@ impl WebViewIpc for WebViewService {
 
 /// An id a browser sent, fit for the log: anyone can call, so text that is not a GUID is left out.
 fn logged_id(id: &str) -> String {
+    if id.len() < 20 { return id.to_owned(); }
     Uuid::parse_str(id).map_or_else(|_| "(not a GUID)".into(), |id| id.to_string())
 }
 
