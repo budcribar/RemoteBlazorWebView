@@ -2,6 +2,7 @@ using Grpc.Core;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Text;
@@ -23,6 +24,9 @@ namespace PeakSWC.RemoteWebView
         private readonly Channel<StringRequest> browserResponseChannel = Channel.CreateUnbounded<StringRequest>();
         private readonly ConcurrentQueue<StringRequest> messageHistory = new ConcurrentQueue<StringRequest>();
         private readonly ConcurrentDictionary<BrowserResponseNode, Channel<StringRequest>> observers = new();
+        private readonly HashSet<Task> processMessagesTasks = new();
+        private volatile Task? processMessagesTask;
+        private volatile string lentBy = string.Empty;
         private readonly CancellationToken cancellationToken;
         private readonly ILogger<RemoteWebViewService> logger;
 
@@ -41,7 +45,7 @@ namespace PeakSWC.RemoteWebView
         /// The remote user who passed control to the owner (the PC's own window): they may take it back, so a technician who lets the
         /// person at the PC do something hands-on is not stuck if nobody is there. Empty once control moves any other way.
         /// </summary>
-        public string LentBy { get; set; } = string.Empty;
+        public string LentBy { get => lentBy; set => lentBy = value; }
 
         /// <summary>The signed-in user id of an attached connection, or null when it is not attached.</summary>
         public string? ConnectionUserId(string clientId)
@@ -56,25 +60,52 @@ namespace PeakSWC.RemoteWebView
         public void BrowserResponseStream(BrowserResponseNode brn, CancellationTokenSource linkedToken)
         {
             var channel = Channel.CreateUnbounded<StringRequest>();
-          
+            var token = linkedToken.Token;
+
             lock (browserStateLock)
             {
                 foreach (var message in messageHistory)
                     channel.Writer.TryWrite(message);
                 if (latestScroll != null) channel.Writer.TryWrite(latestScroll);
                 observers.TryAdd(brn, channel);
+
+                // The loop must always start: it is what takes the browser out of the session again when its stream ends.
+                // Started with the stream's token it never ran for a browser that left straight after joining (a cancelled
+                // token cancels the start), and that browser stayed in the roster for the rest of the session.
+                Task? task = null;
+                task = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await ProcessMessages(brn, token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        lock (browserStateLock)
+                        {
+                            if (task != null)
+                                processMessagesTasks.Remove(task);
+                        }
+                    }
+                }, CancellationToken.None);
+                processMessagesTasks.Add(task);
+                processMessagesTask = task;
             }
-            // The loop must always start: it is what takes the browser out of the session again when its stream ends.
-            // Started with the stream's token it never ran for a browser that left straight after joining (a cancelled
-            // token cancels the start), and that browser stayed in the roster for the rest of the session.
-            var token = linkedToken.Token;
-            ProcessMessagesTask = Task.Run(() => ProcessMessages(brn, token), CancellationToken.None);
         }
 
         public Task ClientTask { get; }
         public Task BrowserTask { get; }
 
-        public Task? ProcessMessagesTask { get; set; }
+        public Task? ProcessMessagesTask { get => processMessagesTask; set => processMessagesTask = value; }
+
+        /// <summary>Snapshot of all active browser message-processing tasks for disposal/shutdown tracking.</summary>
+        public Task[] GetProcessMessagesTasks()
+        {
+            lock (browserStateLock)
+            {
+                return processMessagesTasks.ToArray();
+            }
+        }
 
         private async Task WriteMessage(IServerStreamWriter<StringRequest> serverStreamWriter, StringRequest message, bool isMirror, CancellationToken cancellationToken)
         {
@@ -201,7 +232,8 @@ namespace PeakSWC.RemoteWebView
               .Append(",\"owner\":").Append(brn.ClientId == ownerClientId ? "true" : "false")
               .Append(",\"primary\":").Append(brn.ClientId == primaryClientId ? "true" : "false")
               .Append(",\"name\":\"").Append(JsonEncodedText.Encode(brn.UserName).ToString()).Append('"');
-            if (brn.ClientId == LentBy && LentBy.Length > 0 && primaryClientId == ownerClientId)
+            var currentLentBy = lentBy;
+            if (currentLentBy.Length > 0 && brn.ClientId == currentLentBy && primaryClientId == ownerClientId)
                 sb.Append(",\"lender\":true"); // may take control back (SetPrimary)
             sb.Append('}');
         }
@@ -271,9 +303,10 @@ namespace PeakSWC.RemoteWebView
                 {
                     await foreach (var request in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        if (brn.IsPrimary || !request.Request.Contains("EndInvokeDotNet", StringComparison.Ordinal))
+                        bool isPrimary = brn.IsPrimary;
+                        if (isPrimary || !request.Request.Contains("EndInvokeDotNet", StringComparison.Ordinal))
                         {
-                            await WriteMessage(brn.StreamWriter, request, !brn.IsPrimary, cancellationToken).ConfigureAwait(false);
+                            await WriteMessage(brn.StreamWriter, request, !isPrimary, cancellationToken).ConfigureAwait(false);
                             if (logger.IsEnabled(LogLevel.Information))
                                 logger.LogDebug($"WebView -> Browser {request.Id} {request.Request}");
                         }

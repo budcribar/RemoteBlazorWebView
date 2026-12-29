@@ -59,6 +59,8 @@ namespace PeakSWC.RemoteWebView.EndPoints
                     }
 
                     // The first load serves the page; a later one is a refresh (the app restarts), except the owner's first.
+                    // The page counts as served only once it has been sent: a reload while the first load is still on its way
+                    // is given the page too (it must not restart the app), and a load that fails leaves nothing to undo.
                     if (ServesPage(serviceState, context))
                     {
                         LogPageRequest(context, guid.ToString(), serviceState, serviceState.Refresh ? "served the page (the owner's first load)" : "served the page (first load)");
@@ -82,9 +84,13 @@ namespace PeakSWC.RemoteWebView.EndPoints
                         var voiceKey = serviceState.Voice?.TakeControllerPage(context, guid.ToString());
                         using Stream stream = fileStream.Stream;
                         await stream.CopyToAsync(context.Response.Body).ConfigureAwait(false);
-                        serviceState.Refresh = true;
-                        if (OwnerAccess.HasOwnerCookie(context, serviceState))
-                            serviceState.OwnerPageServed = true;
+                        bool ownerPage = OwnerAccess.HasOwnerCookie(context, serviceState);
+                        lock (serviceState.PageStateLock)
+                        {
+                            serviceState.Refresh = true;
+                            if (ownerPage)
+                                serviceState.OwnerPageServed = true;
+                        }
                         if (voiceKey is not null)
                             await context.Response.WriteAsync(VoiceRoom.ControllerScript(guid, voiceKey)).ConfigureAwait(false);
                     }
@@ -125,9 +131,14 @@ namespace PeakSWC.RemoteWebView.EndPoints
                 catch (Exception)
                 {
                     LogPageRequest(context, guid.ToString(), serviceState, serviceState == null ? "no app registered this id in time" : "failed");
-                    context.Response.StatusCode = StatusCodes.Status404NotFound;
-                    context.Response.ContentType = "text/html";
-                    await context.Response.WriteAsync(RestartFailedPage.Html(guid.ToString(), true)).ConfigureAwait(false);
+                    if (!context.Response.HasStarted)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        context.Response.ContentType = "text/html";
+                        await context.Response.WriteAsync(RestartFailedPage.Html(guid.ToString(), true)).ConfigureAwait(false);
+                    }
+                    else
+                        context.Abort(); // part of the page is out: a normal end would make it look complete
                     return;
                 }
                
@@ -141,8 +152,11 @@ namespace PeakSWC.RemoteWebView.EndPoints
         /// the session can reach the new copy of the app before the app's own window does, and the window's load must not
         /// then restart the app it belongs to. The owner's later loads are refreshes like anyone else's.
         /// </summary>
-        internal static bool ServesPage(ServiceState serviceState, HttpContext context) =>
-            !serviceState.Refresh || (!serviceState.OwnerPageServed && OwnerAccess.HasOwnerCookie(context, serviceState));
+        internal static bool ServesPage(ServiceState serviceState, HttpContext context)
+        {
+            lock (serviceState.PageStateLock)
+                return !serviceState.Refresh || (!serviceState.OwnerPageServed && OwnerAccess.HasOwnerCookie(context, serviceState));
+        }
 
         // The object captured before the loop is the registration that was live when
         // this wait started. A missing key or a different object means that registration

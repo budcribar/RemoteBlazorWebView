@@ -86,6 +86,30 @@ namespace PeakSWC.RemoteWebView
         private ClientFileSyncManager? fileClient;
         private readonly CancellationTokenSource cts = new();
         private int _disposed;
+
+        private CancellationToken GetSafeToken()
+        {
+            try
+            {
+                return Volatile.Read(ref _disposed) != 0 ? new CancellationToken(canceled: true) : cts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return new CancellationToken(canceled: true);
+            }
+        }
+
+        private void CancelCts()
+        {
+            try
+            {
+                if (Volatile.Read(ref _disposed) == 0)
+                    cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
         #endregion
 
         public string HostHtmlPath { get; } = hostHtmlPath;
@@ -141,7 +165,8 @@ namespace PeakSWC.RemoteWebView
                 {
                     logger.LogDebug(" Id: {Id} ServerUri: {ServerUri} Markup: {Markup} PingInterval: {PingIntervalSeconds} Group:{Group} EnableMirrors:{EnableMirrors}", blazorWebView.Id, blazorWebView.ServerUri, blazorWebView.Markup.Replace("\r\n", "").Replace(" ", ""), PingIntervalSeconds, blazorWebView.Group, blazorWebView.EnableMirrors);
                 }
-                var events = client.CreateWebView(new CreateWebViewRequest { Id = blazorWebView.Id.ToString(), HtmlHostPath = HostHtmlPath, Markup = blazorWebView.Markup, Group = blazorWebView.Group, HostName = Dns.GetHostName(), Pid = Environment.ProcessId, ProcessName = Process.GetCurrentProcess().ProcessName, EnableMirrors = blazorWebView.EnableMirrors, VoiceHostKey = (blazorWebView as IVoiceHost)?.VoiceHostKey ?? "", OwnerKey = blazorWebView.OwnerKey ?? "", ParticipantEvents = true, LocalPageEvents = true, AppKey = appKey }, cancellationToken: cts.Token);
+                var token = GetSafeToken();
+                var events = client.CreateWebView(new CreateWebViewRequest { Id = blazorWebView.Id.ToString(), HtmlHostPath = HostHtmlPath, Markup = blazorWebView.Markup, Group = blazorWebView.Group, HostName = Dns.GetHostName(), Pid = Environment.ProcessId, ProcessName = Process.GetCurrentProcess().ProcessName, EnableMirrors = blazorWebView.EnableMirrors, VoiceHostKey = (blazorWebView as IVoiceHost)?.VoiceHostKey ?? "", OwnerKey = blazorWebView.OwnerKey ?? "", ParticipantEvents = true, LocalPageEvents = true, AppKey = appKey }, cancellationToken: token);
 
                 Exception? exception = ProcessBrowserMessages(blazorWebView, events).Result;
 
@@ -150,7 +175,7 @@ namespace PeakSWC.RemoteWebView
                     throw exception;
                 }
                 fileClient = new ClientFileSyncManager(client, blazorWebView.Id, HostHtmlPath, fileProvider, FireDisconnected, logger, StaticContentCacheControl.ProviderOrDefault(blazorWebView.StaticContentCacheControlProvider));
-                fileClient.HandleServerRequests(cts.Token);
+                fileClient.HandleServerRequests(token);
 
                 MonitorPingTask(blazorWebView,client);
             }
@@ -159,19 +184,19 @@ namespace PeakSWC.RemoteWebView
 
         private void MonitorPingTask(IBlazorWebView blazorWebView, WebViewIPC.WebViewIPCClient client)
         {
+            var token = GetSafeToken();
             _ = Task.Factory.StartNew(async () =>
             {
-                var pings = client.Ping(cancellationToken: cts.Token);
-             
                 try
                 {
-                    await pings.RequestStream.WriteAsync(new PingMessageRequest { Id = blazorWebView.Id.ToString(), Initialize = true, PingIntervalSeconds = (int)PingIntervalSeconds },cts.Token).ConfigureAwait(false);
+                    var pings = client.Ping(cancellationToken: token);
+                    await pings.RequestStream.WriteAsync(new PingMessageRequest { Id = blazorWebView.Id.ToString(), Initialize = true, PingIntervalSeconds = (int)PingIntervalSeconds }, token).ConfigureAwait(false);
 
-                    await foreach (var message in pings.ResponseStream.ReadAllAsync(cts.Token).ConfigureAwait(false))
+                    await foreach (var message in pings.ResponseStream.ReadAllAsync(token).ConfigureAwait(false))
                     {
                         if (message.Cancelled) throw new Exception("Ping timeout exceeded");
 
-                        await pings.RequestStream.WriteAsync(new PingMessageRequest { Id = message.Id, Initialize = false }, cts.Token).ConfigureAwait(false);
+                        await pings.RequestStream.WriteAsync(new PingMessageRequest { Id = message.Id, Initialize = false }, token).ConfigureAwait(false);
                     }
                 }
                 catch (Exception ex)
@@ -179,7 +204,7 @@ namespace PeakSWC.RemoteWebView
                     FireDisconnected(ex);
                 }
 
-            }, cts.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         private async Task<Exception?> ProcessBrowserMessages(IBlazorWebView blazorWebView, AsyncServerStreamingCall<WebMessageResponse> events)
@@ -190,9 +215,10 @@ namespace PeakSWC.RemoteWebView
 
             _ = Task.Factory.StartNew(async () =>
             {
+                var token = GetSafeToken();
                 try
                 {
-                    await foreach (var message in events.ResponseStream.ReadAllAsync(cts.Token).ConfigureAwait(false))
+                    await foreach (var message in events.ResponseStream.ReadAllAsync(token).ConfigureAwait(false))
                     {
                         ReadOnlySpan<char> responseSpan = message.Response.AsSpan();
                         int separatorIndex = responseSpan.IndexOf(':');
@@ -215,16 +241,16 @@ namespace PeakSWC.RemoteWebView
                                 try
                                 {
                                     // TODO Create property for timeout value
-                                    await Task.Delay(TimeSpan.FromSeconds(90), cts.Token).ConfigureAwait(false);
+                                    await Task.Delay(TimeSpan.FromSeconds(90), token).ConfigureAwait(false);
                                 }
                                 catch (Exception) { return; }
 
                                 if (!connected)
                                 {
                                     FireDisconnected(new Exception("Browser connection timed out"));
-                                    cts.Cancel();
+                                    CancelCts();
                                 }
-                            }, cts.Token);
+                            }, token);
                             completionSource.TrySetResult(true); // Signal completion
                         }
                         else if (commandSpan.Equals("created", StringComparison.OrdinalIgnoreCase))
@@ -250,7 +276,7 @@ namespace PeakSWC.RemoteWebView
                                 Shutdown();
                                 FireRefreshed();
                                 logger.LogDebug("Service refreshed. Connection shut down.");
-                                cts.Cancel();
+                                CancelCts();
                             }
                             break; // Exit processing after refresh
                         }
@@ -259,7 +285,7 @@ namespace PeakSWC.RemoteWebView
                             var shutdownException = new Exception("Server shut down connection");
                             FireDisconnected(shutdownException);
                             logger.LogWarning(shutdownException, "Received 'shutdown' command from server.");
-                            cts.Cancel();
+                            CancelCts();
                             break; // Exit processing on shutdown
                         }
                         else if (commandSpan.Equals("participants", StringComparison.OrdinalIgnoreCase))
@@ -285,7 +311,7 @@ namespace PeakSWC.RemoteWebView
                         {
                             ReadOnlySpan<char> payloadSpan = responseSpan[(separatorIndex + 1)..];
                             string payloadString = payloadSpan.ToString(); // Convert span to string here
-                            connected = await HandleConnectedAsync(blazorWebView, payloadString, message.Cookies, cts.Token).ConfigureAwait(false);
+                            connected = await HandleConnectedAsync(blazorWebView, payloadString, message.Cookies, token).ConfigureAwait(false);
                         }
                         else
                         {
@@ -337,7 +363,7 @@ namespace PeakSWC.RemoteWebView
 
             try
             {
-                var token = cts.Token;
+                var token = GetSafeToken();
                 var reply = blazorWebView.AppMessages is { } handlers
                     ? await handlers.DispatchAsync(message, token).ConfigureAwait(false)
                     : AppMessageHandlers.Failed(new AppReplyEnvelope { CorrelationId = message.CorrelationId }, AppMessageErrors.UnknownCommand, "This app answers no app messages.");
@@ -564,7 +590,13 @@ namespace PeakSWC.RemoteWebView
             if (fileClient is { } fc)
                 await fc.CloseAsync().ConfigureAwait(false);
 
-            cts.Cancel();
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
             cts.Dispose();
             await ShutdownChannelAsync().ConfigureAwait(false);
         }

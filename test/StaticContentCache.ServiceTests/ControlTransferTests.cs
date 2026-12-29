@@ -21,6 +21,21 @@ public sealed class RestartGracePeriodCollection
 public class ControlTransferTests
 {
     [Fact]
+    public async Task The_session_goes_on_when_the_owner_connects_just_after_the_controller_left()
+    {
+        await using var s = new Session();
+        var remote = s.Join("remote");
+        await s.Send("remote", 1);
+        await WaitFor(() => s.State.PrimaryClientId == "remote");
+        remote.Leave();
+        await Task.Delay(BrowserIPCService.PrimaryStreamRestartHandoff / 4);
+        s.Join("owner", owner: true);
+        await WaitFor(() => s.State.PrimaryClientId == "owner");
+        await Task.Delay(BrowserIPCService.PrimaryStreamRestartHandoff + TimeSpan.FromSeconds(1));
+        Assert.True(s.IsRegistered, "The session was shut down although the owner is attached and in control");
+    }
+
+    [Fact]
     public async Task When_the_app_sent_an_owner_key_an_owner_claim_without_the_token_is_ignored()
     {
         await using var s = new Session(ownerKey: "app-secret");

@@ -6,7 +6,8 @@ namespace PeakSWC.RemoteWebView
     {
         public IServerStreamWriter<StringRequest> StreamWriter { get; set; } = streamWriter;
         public string ClientId { get; set; } = clientId;
-        public bool IsPrimary { get; set; } = isPrimary;
+        private volatile bool _isPrimary = isPrimary;
+        public bool IsPrimary { get => _isPrimary; set => _isPrimary = value; }
 
         /// <summary>The signed-in user's display name on this connection (empty without authorization). Shown in the roster.</summary>
         public string UserName { get; init; } = string.Empty;

@@ -67,18 +67,18 @@ namespace PeakSWC.RemoteWebView
             double initialTotal, newTotal;
             do
             {
-                initialTotal = _totalResponseTime;
+                initialTotal = Volatile.Read(ref _totalResponseTime);
                 newTotal = initialTotal + responseTime;
             } while (initialTotal != Interlocked.CompareExchange(ref _totalResponseTime, newTotal, initialTotal));
 
-            _responseTimes.Add(responseTime);
+            Volatile.Read(ref _responseTimes).Add(responseTime);
 
             // Update max response time and log thread pool stats if a new max is detected
             double initialMax, computedMax;
             bool isNewMax = false;
             do
             {
-                initialMax = _maxResponseTime;
+                initialMax = Volatile.Read(ref _maxResponseTime);
                 computedMax = Math.Max(initialMax, responseTime);
                 if (computedMax > initialMax)
                 {
@@ -92,13 +92,13 @@ namespace PeakSWC.RemoteWebView
                 LogThreadPoolStats();
             }
 
-            // Update min response time if responseTime > 0
+            // Update min response time if responseTime >= 0
             if (responseTime >= 0)
             {
                 double initialMin, computedMin;
                 do
                 {
-                    initialMin = _minResponseTime;
+                    initialMin = Volatile.Read(ref _minResponseTime);
                     computedMin = Math.Min(initialMin, responseTime);
                 } while (initialMin != Interlocked.CompareExchange(ref _minResponseTime, computedMin, initialMin));
             }
@@ -171,7 +171,7 @@ namespace PeakSWC.RemoteWebView
         public double GetAverageResponseTime()
         {
             var totalReq = Interlocked.Read(ref _totalRequests);
-            return totalReq > 0 ? _totalResponseTime / totalReq : 0.0;
+            return totalReq > 0 ? Volatile.Read(ref _totalResponseTime) / totalReq : 0.0;
         }
 
         /// <summary>
@@ -182,7 +182,7 @@ namespace PeakSWC.RemoteWebView
             if (percentiles == null || percentiles.Count == 0)
                 percentiles = new List<int> { 50, 90, 99 };
 
-            var sortedTimes = _responseTimes.OrderBy(x => x).ToList();
+            var sortedTimes = Volatile.Read(ref _responseTimes).OrderBy(x => x).ToList();
             var n = sortedTimes.Count;
             var results = new Dictionary<int, double>();
 
@@ -217,14 +217,15 @@ namespace PeakSWC.RemoteWebView
         /// </summary>
         public Dictionary<string, object> GetStats()
         {
+            var minResponseTime = Volatile.Read(ref _minResponseTime);
             return new Dictionary<string, object>
             {
                 { "TotalRequests", Interlocked.Read(ref _totalRequests) },
                 { "SuccessfulRequests", Interlocked.Read(ref _successfulRequests) },
                 { "FailedRequests", Interlocked.Read(ref _failedRequests) },
                 { "AverageResponseTime(ms)", GetAverageResponseTime() },
-                { "MaxResponseTime(ms)", _maxResponseTime },
-                { "MinResponseTime(ms)", _minResponseTime == double.MaxValue ? 0.0 : _minResponseTime },
+                { "MaxResponseTime(ms)", Volatile.Read(ref _maxResponseTime) },
+                { "MinResponseTime(ms)", minResponseTime == double.MaxValue ? 0.0 : minResponseTime },
                 { "ErrorTypes", new Dictionary<string, long>(_errorTypes) },
                 { "LatencyPercentiles", GetLatencyPercentiles() },
                 { "ActiveConnections", Interlocked.Read(ref _activeConnections) },
@@ -245,7 +246,7 @@ namespace PeakSWC.RemoteWebView
             Interlocked.Exchange(ref _maxResponseTime, 0.0);
             Interlocked.Exchange(ref _minResponseTime, double.MaxValue);
             _errorTypes.Clear();
-            _responseTimes = new ConcurrentBag<double>();
+            Interlocked.Exchange(ref _responseTimes, new ConcurrentBag<double>());
             Interlocked.Exchange(ref _totalBytesSent, 0);
             Interlocked.Exchange(ref _totalBytesReceived, 0);
         }
