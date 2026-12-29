@@ -1,0 +1,45 @@
+# Runs the Rust relay's tests on pull requests and on pushes to net11.
+#
+# net11 deploys rust/remote-webview-server to the live relay (Dockerfile, railway.json). That image only builds the
+# relay, so without this nothing on GitHub ran its tests.
+
+name: Rust relay tests
+
+on:
+  pull_request:
+    paths: &relay
+      - 'rust/remote-webview-server/**'
+      # Compiled into the relay.
+      - 'src/Protos/**'
+      - 'src/RemoteWebViewService.Lib/VoiceClient.js'
+      - 'icons/**'
+      - '.github/workflows/rust-tests.yml'
+  push:
+    branches: [net11]
+    paths: *relay
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust relay tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # The latest stable Rust, as in the Dockerfile's rust:slim image.
+      - name: Update Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Test
+        run: cargo test --locked --manifest-path rust/remote-webview-server/Cargo.toml
