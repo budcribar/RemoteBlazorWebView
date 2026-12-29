@@ -84,6 +84,8 @@ type ActionsOutbound =
 // can flag the session for restart. Keep that handoff short so a real browser
 // disconnect still shuts the app down promptly.
 const PRIMARY_STREAM_RESTART_HANDOFF: Duration = Duration::from_secs(2);
+/// How long a session that ends waits for its app to take the "shutdown:" message.
+const SHUTDOWN_NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct BrowserClient {
     key: String,
@@ -2904,24 +2906,35 @@ async fn shutdown_session_inner(
             sessions.remove(id)
         }
     };
-    if let Some(session) = removed {
-        record_shutdown_reason(state, id, reason).await;
+    let Some(session) = removed else {
+        return;
+    };
+    // In a task of its own: a caller that hangs up part way (the app does, as it exits) must not leave the session
+    // half closed. It is already out of the list, so no later shutdown would finish the job.
+    let state = state.clone();
+    let id = id.to_owned();
+    let reason = reason.to_owned();
+    let _ = tokio::spawn(async move {
+        record_shutdown_reason(&state, &id, &reason).await;
         if !session
             .restart_requested
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            let _ = session
-                .create_tx
-                .send(Ok(WebMessageResponse {
+            // Bounded: an app that no longer reads its messages must not keep the browsers waiting.
+            let _ = tokio::time::timeout(
+                SHUTDOWN_NOTICE_TIMEOUT,
+                session.create_tx.send(Ok(WebMessageResponse {
                     response: "shutdown:".into(),
                     url: String::new(),
                     cookies: String::new(),
-                }))
-                .await;
+                })),
+            )
+            .await;
         }
         let _ = session.closed_tx.send_replace(true);
         let _ = state.client_events.send(());
-    }
+    })
+    .await;
 }
 
 async fn fail_launches_on_disconnect(state: &AppState, machine_id: &str) {
@@ -3835,44 +3848,13 @@ impl BrowserIpc for BrowserService {
             if remaining_streams > 0 {
                 return;
             }
-            let should_wait_for_restart = {
-                let _control = session_for_stream.control_change.lock().await;
-                let was_primary = *session_for_stream.primary_client_id.read().await == client_id;
-                let owner = session_for_stream.owner_client_id.read().await.clone();
-                let owner_connected = {
-                    let mut clients = session_for_stream.clients.lock().await;
-                    if clients
-                        .get(&client_id)
-                        .is_some_and(|entry| entry.active_streams > 0)
-                    {
-                        return;
-                    }
-                    if !was_primary && owner != client_id {
-                        clients.remove(&client_id);
-                    }
-                    !owner.is_empty()
-                        && owner != client_id
-                        && clients.get(&owner).is_some_and(|c| c.active_streams > 0)
-                };
-                if *session_for_stream.closed_tx.borrow() {
-                    return;
-                }
-                if was_primary && owner_connected {
-                    *session_for_stream.lent_by.write().await = String::new();
-                    set_primary(&session_for_stream, &owner).await;
-                    false
-                } else {
-                    was_primary
-                }
-            };
-            if should_wait_for_restart {
+            if !session_continues_without(&session_for_stream, &client_id).await {
                 // On a browser reload, Chromium closes the gRPC-Web stream concurrently with
                 // issuing GET /{id}/...; give nested_refresh/root_page a brief window to set
                 // restart_requested and send "refreshed:" before we send "shutdown:".
-                if !*session_for_stream.closed_tx.borrow()
-                    && !session_for_stream
-                        .restart_requested
-                        .load(std::sync::atomic::Ordering::Acquire)
+                if !session_for_stream
+                    .restart_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
                 {
                     let mut closed_rx = session_for_stream.closed_tx.subscribe();
                     let _ = tokio::time::timeout(PRIMARY_STREAM_RESTART_HANDOFF, async {
@@ -3883,21 +3865,12 @@ impl BrowserIpc for BrowserService {
                     })
                     .await;
                 }
-                let should_shutdown = {
-                    let _control = session_for_stream.control_change.lock().await;
-                    !*session_for_stream.closed_tx.borrow()
-                        && !session_for_stream
-                            .restart_requested
-                            .load(std::sync::atomic::Ordering::Acquire)
-                        && *session_for_stream.primary_client_id.read().await == client_id
-                        && session_for_stream
-                            .clients
-                            .lock()
-                            .await
-                            .get(&client_id)
-                            .is_none_or(|c| c.active_streams == 0)
-                };
-                if should_shutdown {
+                // Asked again after the wait: the owner, or this same browser, may have come back meanwhile.
+                if !session_for_stream
+                    .restart_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && !session_continues_without(&session_for_stream, &client_id).await
+                {
                     shutdown_session_if_current(
                         &state_for_stream,
                         &stream_id,
@@ -4356,6 +4329,42 @@ async fn set_primary(session: &Session, target: &str) {
     *session.primary_client_id.write().await = target.to_owned();
     *session.sequence.lock().await = (1, BTreeMap::new());
     broadcast_primary_changed(session, target).await;
+}
+
+/// Whether the session goes on after a browser's last stream closed: it has ended already, the browser is back, someone else
+/// holds control, or the connected owner is given control back here. A browser that is really gone leaves the roster.
+/// Decided under the control-change lock, so a hand-off in progress finishes first.
+async fn session_continues_without(session: &Session, client_id: &str) -> bool {
+    let _control = session.control_change.lock().await;
+    if *session.closed_tx.borrow() {
+        return true;
+    }
+    let is_primary = *session.primary_client_id.read().await == client_id;
+    let owner = session.owner_client_id.read().await.clone();
+    {
+        let mut clients = session.clients.lock().await;
+        if clients
+            .get(client_id)
+            .is_some_and(|client| client.active_streams > 0)
+        {
+            return true;
+        }
+        let owner_takes_over = owner != client_id
+            && clients
+                .get(&owner)
+                .is_some_and(|client| client.active_streams > 0);
+        if is_primary && !owner_takes_over {
+            return false;
+        }
+        if owner != client_id {
+            clients.remove(client_id);
+        }
+    }
+    if is_primary {
+        session.lent_by.write().await.clear();
+        set_primary(session, &owner).await;
+    }
+    true
 }
 
 async fn process_client_response(session: &Session, response: ClientFileReadResponse) {
@@ -7877,6 +7886,13 @@ mod tests {
         (session, create_rx)
     }
 
+    /// Lets every spawned task run until it waits for something.
+    async fn let_tasks_run() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn start_app_concurrent_non_owner_claims_only_once() {
         let state = test_state();
@@ -7889,10 +7905,13 @@ mod tests {
         let mut h2 = HeaderMap::new();
         h2.insert(header::COOKIE, HeaderValue::from_static("caller=two"));
 
-        let (r1, r2) = tokio::join!(
-            start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h1),
-            start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h2),
-        );
+        // Holding the cookies keeps a caller that got past the in-use check from finishing, so both are in at once.
+        let held = session.captured_cookies.read().await;
+        let one = tokio::spawn(start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h1));
+        let two = tokio::spawn(start_app(State(state.clone()), AxumPath(id.clone()), Query(HashMap::new()), h2));
+        let_tasks_run().await;
+        drop(held);
+        let (r1, r2) = (one.await.unwrap(), two.await.unwrap());
 
         let mut statuses = [r1.status(), r2.status()];
         statuses.sort_by_key(|s| s.as_u16());
@@ -7986,9 +8005,15 @@ mod tests {
                 ..Default::default()
             })
         };
-        let (r1, r2) = tokio::join!(
+        // Both calls queue for the launches, so a check and an insert under separate locks would interleave.
+        let held = state.launches.lock().await;
+        let (r1, r2, ()) = tokio::join!(
             service.start_session(make_req()),
             service.start_session(make_req()),
+            async move {
+                let_tasks_run().await;
+                drop(held);
+            },
         );
         let r1 = r1.unwrap().into_inner();
         let r2 = r2.unwrap().into_inner();
@@ -8115,6 +8140,241 @@ mod tests {
             "must not transfer primary to a client with 0 active streams"
         );
     }
+
+    async fn open_stream(service: &BrowserService, id: &str, client: &str, is_owner: bool) -> BrowserOutbound {
+        service
+            .receive_message(Request::new(ReceiveMessageRequest {
+                id: id.into(),
+                client_id: client.into(),
+                client_key: format!("k-{client}"),
+                is_owner,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn hand_control(service: &BrowserService, id: &str, from: &str, to: &str) {
+        service
+            .set_primary(Request::new(SetPrimaryRequest {
+                id: id.into(),
+                client_id: from.into(),
+                client_key: format!("k-{from}"),
+                target: to.into(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// A session where the owner has handed control to a technician; both are connected.
+    async fn session_with_tech_in_control() -> (
+        AppState,
+        BrowserService,
+        Arc<Session>,
+        mpsc::Receiver<Result<WebMessageResponse, Status>>,
+        BrowserOutbound,
+        BrowserOutbound,
+    ) {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+        let service = BrowserService { state: state.clone() };
+        let owner = open_stream(&service, &id, "owner", true).await;
+        let tech = open_stream(&service, &id, "tech", false).await;
+        hand_control(&service, &id, "owner", "tech").await;
+        assert_eq!(*session.primary_client_id.read().await, "tech");
+        (state, service, session, create_rx, owner, tech)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_leaves_gives_control_to_the_owner_and_leaves_the_roster() {
+        let (state, _service, session, _create_rx, _owner, tech) = session_with_tech_in_control().await;
+        *session.lent_by.write().await = "tech".into();
+        let mut messages = session.browser_messages.subscribe();
+
+        drop(tech);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert_eq!(*session.primary_client_id.read().await, "owner");
+        assert_eq!(*session.lent_by.read().await, "");
+        assert_eq!(session.clients.lock().await.keys().collect::<Vec<_>>(), ["owner"]);
+        let mut roster = None;
+        while let Ok(message) = messages.try_recv() {
+            if message.request.starts_with("participants:") {
+                roster = Some(message.request);
+            }
+        }
+        let roster = roster.expect("the roster is sent");
+        assert!(roster.contains("owner") && !roster.contains("tech"), "{roster}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_who_comes_back_during_the_handoff_wait_keeps_the_session() {
+        let (state, service, session, _create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let _owner = open_stream(&service, &session.id, "owner", true).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert!(!*session.closed_tx.borrow());
+        assert_eq!(*session.primary_client_id.read().await, "owner");
+        assert_eq!(session.clients.lock().await.keys().collect::<Vec<_>>(), ["owner"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_comes_back_during_the_handoff_wait_keeps_the_session() {
+        let (state, service, session, _create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let _tech = open_stream(&service, &session.id, "tech", false).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(state.sessions.read().await.contains_key(&session.id));
+        assert_eq!(*session.primary_client_id.read().await, "tech");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ends_when_its_controller_leaves_and_nobody_comes_back() {
+        let (state, _service, session, mut create_rx, owner, tech) = session_with_tech_in_control().await;
+        drop(owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tech);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        assert!(!state.sessions.read().await.contains_key(&session.id));
+        assert!(*session.closed_tx.borrow());
+        assert_eq!(create_rx.try_recv().unwrap().unwrap().response, "shutdown:");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_whose_caller_hangs_up_still_closes_the_session() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        // Kept, never read: the app's queue stays full.
+        let (session, _create_rx) = test_session(&id, "");
+        state.sessions.write().await.insert(id.clone(), session.clone());
+        while session.create_tx.try_send(Ok(WebMessageResponse::default())).is_ok() {}
+
+        let service = WebViewService { state: state.clone() };
+        let call = service.shutdown(Request::new(IdMessageRequest { id: id.clone() }));
+        assert!(tokio::time::timeout(Duration::from_millis(50), call).await.is_err());
+
+        tokio::time::sleep(SHUTDOWN_NOTICE_TIMEOUT).await;
+        let_tasks_run().await;
+        assert!(!state.sessions.read().await.contains_key(&id));
+        assert!(*session.closed_tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn concurrent_creates_stay_within_the_groups_session_limit() {
+        let mut state = test_state();
+        state.authorization_enabled = true;
+        state.group_cache.lock().await.insert(
+            "shop".into(),
+            (
+                Instant::now() + Duration::from_secs(60),
+                RemoteTicketGroupInfo {
+                    active: true,
+                    max_concurrent_sessions: 1,
+                },
+            ),
+        );
+        let create = || {
+            let service = WebViewService { state: state.clone() };
+            tokio::spawn(async move {
+                let mut answers = service
+                    .create_web_view(Request::new(CreateWebViewRequest {
+                        id: Uuid::new_v4().to_string(),
+                        group: "shop".into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                tokio_stream::StreamExt::next(&mut answers).await.unwrap().unwrap().response
+            })
+        };
+        // Both pass the first count, then wait here.
+        let held = state.session_controllers.lock().await;
+        let (one, two) = (create(), create());
+        let_tasks_run().await;
+        drop(held);
+
+        let mut answers = [one.await.unwrap(), two.await.unwrap()];
+        answers.sort();
+        assert_eq!(answers, ["createFailed:session_limit_reached", "created:"]);
+        assert_eq!(state.sessions.read().await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_that_waited_while_control_moved_is_dropped() {
+        let (state, _service, session, mut create_rx, _owner, _tech) = session_with_tech_in_control().await;
+        let held = session.sequence.lock().await;
+        let send = tokio::spawn({
+            let service = BrowserService { state: state.clone() };
+            let id = session.id.clone();
+            async move {
+                service
+                    .send_message(Request::new(SendSequenceMessageRequest {
+                        id,
+                        client_id: "tech".into(),
+                        client_key: "k-tech".into(),
+                        message: "__bwv:stale".into(),
+                        sequence: 1,
+                        is_primary: true,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+            }
+        });
+        let_tasks_run().await;
+        *session.primary_client_id.write().await = "owner".into();
+        drop(held);
+        send.await.unwrap();
+
+        assert!(create_rx.try_recv().is_err(), "the old controller's input must not reach the app");
+        assert_eq!(session.sequence.lock().await.0, 1, "the new controller's numbering is untouched");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_that_times_out_closes_the_session() {
+        let state = test_state();
+        let id = Uuid::new_v4().to_string();
+        let (session, mut create_rx) = test_session(&id, "");
+        *session.file_tx.write().await = Some(mpsc::channel(1).0);
+        session
+            .page_served
+            .store(true, std::sync::atomic::Ordering::Release);
+        state.sessions.write().await.insert(id.clone(), session.clone());
+
+        let response = nested_refresh(
+            state.clone(),
+            id.clone(),
+            "page".into(),
+            HashMap::new(),
+            String::new(),
+            HeaderMap::new(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!state.sessions.read().await.contains_key(&id));
+        assert!(*session.closed_tx.borrow(), "streams of the ended session must be told");
+        let mut sent = Vec::new();
+        while let Ok(message) = create_rx.try_recv() {
+            sent.push(message.unwrap().response);
+        }
+        assert_eq!(sent, ["refreshed:", "shutdown:"]);
+    }
 }
-
-
